@@ -1,0 +1,1923 @@
+use crate::{
+    config::{Config, DEFAULT, MODES, NAMES},
+    paint::{self, inside, Canvas},
+    pipeline::{Message, Task, Work, Worker},
+    vision::{Area, Frame, Line},
+    wide, Result,
+};
+use std::{
+    cell::RefCell,
+    collections::HashSet,
+    mem::zeroed,
+    path::Path,
+    ptr::{null, null_mut},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::{Dwm::*, Gdi::*},
+    System::{DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*, Threading::*},
+    UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+};
+const CLASS: &str = "OneKeyScreenTranslateRust";
+const TRAY: u32 = WM_APP + 10;
+const WAKE: u32 = WM_APP + 11;
+const BASE: i32 = 500;
+const GREY: u32 = 0xeef0f1;
+const DARK: u32 = 0x24292d;
+const WHITE: u32 = 0xffffff;
+thread_local! {static APP:RefCell<Option<App>>=const{RefCell::new(None)};}
+#[derive(Clone, Copy, PartialEq)]
+enum Page {
+    Settings,
+    Keys,
+    Manual,
+    Read,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Idle,
+    Screen,
+    Window(HWND),
+    Pick,
+    Region,
+}
+struct Form {
+    hw: HWND,
+    page: Page,
+    font: HFONT,
+    scale: f32,
+}
+impl Drop for Form {
+    fn drop(&mut self) {
+        unsafe {
+            DestroyWindow(self.hw);
+            DeleteObject(self.font);
+        }
+    }
+}
+unsafe fn caption(hw: HWND, s: &str) {
+    SetWindowTextW(hw, wide(s).as_ptr());
+}
+unsafe fn value(hw: HWND) -> String {
+    let mut buf = vec![0u16; GetWindowTextLengthW(hw) as usize + 1];
+    let n = GetWindowTextW(hw, buf.as_mut_ptr(), buf.len() as i32);
+    String::from_utf16_lossy(&buf[..n as usize])
+}
+unsafe fn area(hw: HWND) -> Area {
+    let mut r = zeroed();
+    GetClientRect(hw, &mut r);
+    let mut p = POINT { x: 0, y: 0 };
+    ClientToScreen(hw, &mut p);
+    (p.x, p.y, r.right, r.bottom)
+}
+unsafe fn monitor(work: bool) -> Area {
+    let mut pt = zeroed();
+    GetCursorPos(&mut pt);
+    let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    let mut info: MONITORINFO = zeroed();
+    info.cbSize = size_of::<MONITORINFO>() as u32;
+    GetMonitorInfoW(mon, &mut info);
+    let r = if work { info.rcWork } else { info.rcMonitor };
+    (r.left, r.top, r.right - r.left, r.bottom - r.top)
+}
+unsafe fn show(hw: HWND) {
+    ShowWindow(
+        hw,
+        if IsIconic(hw) != 0 {
+            SW_RESTORE
+        } else {
+            SW_SHOW
+        },
+    );
+    SetForegroundWindow(hw);
+    redraw(hw);
+}
+unsafe fn redraw(hw: HWND) {
+    InvalidateRect(hw, null(), 0);
+}
+unsafe fn popup(hw: HWND, r: Area) {
+    SetWindowPos(
+        hw,
+        HWND_TOPMOST,
+        r.0,
+        r.1,
+        r.2,
+        r.3,
+        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+    );
+    redraw(hw);
+}
+unsafe fn menu(hw: HWND, items: &[(usize, &str)]) -> usize {
+    let m = CreatePopupMenu();
+    let mut pt = zeroed();
+    GetCursorPos(&mut pt);
+    for (id, label) in items {
+        AppendMenuW(m, MF_STRING, *id, wide(label).as_ptr());
+    }
+    SetForegroundWindow(hw);
+    let id = TrackPopupMenu(
+        m,
+        TPM_RETURNCMD | TPM_RIGHTBUTTON,
+        pt.x,
+        pt.y,
+        0,
+        hw,
+        null(),
+    ) as usize;
+    DestroyMenu(m);
+    id
+}
+unsafe fn copy_text(hw: HWND, text: &str) {
+    if text.is_empty() || OpenClipboard(hw) == 0 {
+        return;
+    }
+    let data = wide(text);
+    let mem = GlobalAlloc(GMEM_MOVEABLE, data.len() * 2);
+    if !mem.is_null() {
+        let p = GlobalLock(mem);
+        if !p.is_null() {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), p as *mut u16, data.len());
+            GlobalUnlock(mem);
+            EmptyClipboard();
+            if SetClipboardData(13, mem).is_null() {
+                GlobalFree(mem);
+            }
+        } else {
+            GlobalFree(mem);
+        }
+    }
+    CloseClipboard();
+}
+unsafe fn window(title: &str, style: u32, ex: u32, w: i32, h: i32) -> HWND {
+    let (x, y, mw, mh) = monitor(true);
+    let scale = GetDpiForSystem() as f32 / 96.;
+    let w = (w as f32 * scale) as i32;
+    let h = (h as f32 * scale) as i32;
+    CreateWindowExW(
+        ex,
+        wide(CLASS).as_ptr(),
+        wide(title).as_ptr(),
+        style,
+        x + (mw - w).max(0) / 2,
+        y + (mh - h).max(0) / 2,
+        w.min(mw),
+        h.min(mh),
+        null_mut(),
+        null_mut(),
+        GetModuleHandleW(null()),
+        null(),
+    )
+}
+fn hotkey(s: &str) -> Option<(u32, u32)> {
+    let text = s.to_ascii_uppercase();
+    let mut mods = MOD_NOREPEAT;
+    let mut key = None;
+    for t in text.split('+').map(str::trim) {
+        match t {
+            "CTRL" => mods |= MOD_CONTROL,
+            "ALT" => mods |= MOD_ALT,
+            "SHIFT" => mods |= MOD_SHIFT,
+            "WIN" | "META" => mods |= MOD_WIN,
+            _ => {
+                if key.is_some() {
+                    return None;
+                }
+                key = Some(match t {
+                    "SPACE" => 32,
+                    "BACKSPACE" => 8,
+                    "RETURN" | "ENTER" => 13,
+                    "ESC" => 27,
+                    "TAB" => 9,
+                    "LEFT" => 37,
+                    "UP" => 38,
+                    "RIGHT" => 39,
+                    "DOWN" => 40,
+                    "HOME" => 36,
+                    "END" => 35,
+                    "PGUP" => 33,
+                    "PGDOWN" => 34,
+                    "INSERT" | "INS" => 45,
+                    "DELETE" | "DEL" => 46,
+                    x if x.len() == 1 && x.as_bytes()[0].is_ascii_alphanumeric() => {
+                        x.as_bytes()[0] as u32
+                    }
+                    x if x.starts_with('F') => {
+                        111 + x[1..]
+                            .parse::<u32>()
+                            .ok()
+                            .filter(|v| (1..=24).contains(v))?
+                    }
+                    _ => return None,
+                });
+            }
+        }
+    }
+    Some((mods, key?))
+}
+unsafe fn set_keys(home: HWND, keys: &[String; 5]) -> bool {
+    for i in 0..5 {
+        UnregisterHotKey(home, BASE + i);
+    }
+    let mut ok = true;
+    for (i, s) in keys.iter().enumerate() {
+        if !s.is_empty() {
+            if let Some((m, k)) = hotkey(s) {
+                ok &= RegisterHotKey(home, BASE + i as i32, m, k) != 0
+            } else {
+                ok = false
+            }
+        }
+    }
+    ok
+}
+impl Form {
+    unsafe fn item(&self, id: i32) -> HWND {
+        GetDlgItem(self.hw, id)
+    }
+    unsafe fn get(&self, id: i32) -> String {
+        value(self.item(id))
+    }
+    unsafe fn set(&self, id: i32, text: &str) {
+        caption(self.item(id), text)
+    }
+    unsafe fn make(&self, id: i32, kind: &str, s: &str, r: Area, style: u32) -> HWND {
+        let scale = |x: i32| (x as f32 * self.scale) as i32;
+        let child = CreateWindowExW(
+            if kind == "EDIT" { WS_EX_CLIENTEDGE } else { 0 },
+            wide(kind).as_ptr(),
+            wide(s).as_ptr(),
+            WS_CHILD | WS_VISIBLE | style,
+            scale(r.0),
+            scale(r.1),
+            scale(r.2),
+            scale(r.3),
+            self.hw,
+            id as HMENU,
+            GetModuleHandleW(null()),
+            null(),
+        );
+        SendMessageW(child, WM_SETFONT, self.font as usize, 1);
+        child
+    }
+    unsafe fn button(&self, id: i32, s: &str, r: Area) {
+        self.make(id, "BUTTON", s, r, WS_TABSTOP);
+    }
+    unsafe fn label(&self, id: i32, s: &str, r: Area) {
+        self.make(id, "STATIC", s, r, 0);
+    }
+    unsafe fn edit(&self, id: i32, s: &str, r: Area, more: i32) {
+        self.make(id, "EDIT", s, r, WS_TABSTOP | more as u32);
+    }
+    unsafe fn choice(&self, id: i32, options: &[&str], sel: usize, r: Area) {
+        let child = self.make(
+            id,
+            "COMBOBOX",
+            "",
+            r,
+            WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
+        );
+        for s in options {
+            SendMessageW(child, CB_ADDSTRING, 0, wide(s).as_ptr() as isize);
+        }
+        SendMessageW(child, CB_SETCURSEL, sel, 0);
+    }
+    unsafe fn pick(&self, id: i32) -> usize {
+        SendMessageW(self.item(id), CB_GETCURSEL, 0, 0).max(0) as usize
+    }
+    unsafe fn remote(&self) {
+        let on = matches!(self.pick(20), 1 | 2);
+        let custom_file = self.pick(20) == 4;
+        for id in [26, 37] {
+            ShowWindow(self.item(id), if custom_file { SW_SHOW } else { SW_HIDE });
+        }
+        for id in [22, 23, 24, 32, 33, 34, 41] {
+            ShowWindow(self.item(id), if on { SW_SHOW } else { SW_HIDE });
+        }
+        self.set(
+            30,
+            if custom_file {
+                "模型放在 models\\hunyuan-engine，下面只填文件名。"
+            } else if on {
+                "文字会发给所填服务。换地址后请重新填写密钥。"
+            } else {
+                "不用填账号，打开网页后点“开始翻译”就行。"
+            },
+        );
+        let y = if on {
+            251
+        } else if custom_file {
+            177
+        } else {
+            140
+        };
+        let n = |v: i32| (v as f32 * self.scale) as i32;
+        for (id, off) in [(35, 0), (25, 27), (40, 126), (42, 126)] {
+            SetWindowPos(
+                self.item(id),
+                null_mut(),
+                n(if id == 40 { 392 } else { 22 }),
+                n(y + off),
+                0,
+                0,
+                SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        let mut rect = zeroed();
+        GetWindowRect(self.hw, &mut rect);
+        let decor = rect.bottom - rect.top - area(self.hw).3;
+        SetWindowPos(
+            self.hw,
+            null_mut(),
+            0,
+            0,
+            rect.right - rect.left,
+            n(y + 182) + decor,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        redraw(self.hw);
+    }
+    unsafe fn config(&self, old: &Config) -> Config {
+        let mut c = old.clone();
+        if self.page == Page::Settings {
+            c.mode = self.pick(20);
+            c.lang = self.pick(21);
+            c.url = self.get(22).trim().into();
+            c.model = self.get(23).trim().into();
+            c.gguf = self.get(26).trim().into();
+            c.key = self.get(24).trim().into();
+            c.glossary = self.get(25);
+        } else if self.page == Page::Keys {
+            for i in 0..5 {
+                c.keys[i] = self.get(50 + i as i32).trim().into()
+            }
+        }
+        c
+    }
+    unsafe fn open(page: Page, c: &Config, source: &str, translated: &str) -> Self {
+        let (title, w, h) = match page {
+            Page::Settings => ("翻译设置", 552, 492),
+            Page::Keys => ("快捷键", 490, 423),
+            Page::Manual => ("输入文字", 815, 529),
+            Page::Read => ("看全文", 940, 670),
+        };
+        let big = matches!(page, Page::Manual | Page::Read);
+        let hw = window(
+            title,
+            WS_OVERLAPPED
+                | WS_CAPTION
+                | WS_SYSMENU
+                | WS_CLIPCHILDREN
+                | if big {
+                    WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX
+                } else {
+                    0
+                },
+            0,
+            w,
+            h,
+        );
+        let scale = GetDpiForWindow(hw) as f32 / 96.;
+        let f = Self {
+            hw,
+            page,
+            scale,
+            font: paint::font(((if big { 18. } else { 16. }) * scale) as i32, false),
+        };
+        SetWindowDisplayAffinity(hw, WDA_EXCLUDEFROMCAPTURE);
+        match page {
+            Page::Settings => {
+                f.label(30, "", (22, 14, 490, 27));
+                f.label(31, "翻译方式", (22, 53, 105, 28));
+                f.label(36, "外文种类", (22, 94, 105, 28));
+                f.choice(20, &MODES, c.mode, (136, 48, 375, 210));
+                f.choice(21, &NAMES, c.lang, (136, 89, 375, 310));
+                for (i, (name, t)) in [
+                    ("接口地址", &c.url),
+                    ("模型名称", &c.model),
+                    ("密钥（可空）", &c.key),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let k = i as i32;
+                    f.label(32 + k, name, (22, 134 + 38 * k, 105, 28));
+                    f.edit(
+                        22 + k,
+                        t,
+                        (136, 129 + 38 * k, 375, 30),
+                        ES_AUTOHSCROLL | if k == 2 { ES_PASSWORD } else { 0 },
+                    );
+                }
+                f.label(37, "模型文件名", (22, 134, 105, 28));
+                f.edit(26, &c.gguf, (136, 129, 375, 30), ES_AUTOHSCROLL);
+                f.label(
+                    35,
+                    "自定义翻译（可不填）    例如   feed rate=进给速度",
+                    (22, 251, 488, 27),
+                );
+                f.edit(
+                    25,
+                    &c.glossary,
+                    (22, 278, 489, 83),
+                    ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL as i32,
+                );
+                f.button(40, "保存", (392, 377, 119, 38));
+                f.button(41, "测试连接", (238, 377, 134, 38));
+                f.button(42, "快捷键", (22, 377, 123, 38));
+                f.remote();
+            }
+            Page::Keys => {
+                f.label(
+                    30,
+                    "可输入 F8 或 Ctrl+Alt+T，留空可停用。",
+                    (22, 17, 425, 25),
+                );
+                for (i, name) in ["开始或停止", "只翻一块", "翻译窗口", "看原文", "看全文"]
+                    .iter()
+                    .enumerate()
+                {
+                    let y = 55 + i as i32 * 47;
+                    f.label(70 + i as i32, name, (22, y + 4, 119, 30));
+                    f.edit(50 + i as i32, &c.keys[i], (148, y, 207, 34), ES_AUTOHSCROLL);
+                    f.button(60 + i as i32, "换一个", (363, y, 86, 34));
+                }
+                f.button(43, "恢复默认", (22, 313, 147, 41));
+                f.button(40, "保存", (328, 313, 122, 41));
+            }
+            _ => {
+                let multi = ES_AUTOVSCROLL | ES_MULTILINE | ES_WANTRETURN | WS_VSCROLL as i32;
+                f.label(
+                    71,
+                    if page == Page::Manual {
+                        "输入外文"
+                    } else {
+                        "原文"
+                    },
+                    (0, 0, 1, 1),
+                );
+                f.label(72, "中文", (0, 0, 1, 1));
+                f.edit(
+                    73,
+                    source,
+                    (0, 0, 1, 1),
+                    multi | if page == Page::Read { ES_READONLY } else { 0 },
+                );
+                f.edit(74, translated, (0, 0, 1, 1), multi | ES_READONLY);
+                f.label(
+                    30,
+                    if page == Page::Manual && !c.local() {
+                        "点翻译后，文字会发到联网服务。"
+                    } else {
+                        ""
+                    },
+                    (0, 0, 1, 1),
+                );
+                f.button(44, "复制中文", (0, 0, 1, 1));
+                f.button(
+                    45,
+                    if page == Page::Manual {
+                        "翻译"
+                    } else {
+                        "返回网页"
+                    },
+                    (0, 0, 1, 1),
+                );
+                f.layout();
+            }
+        }
+        show(hw);
+        if page == Page::Manual {
+            SetFocus(f.item(73));
+        }
+        f
+    }
+    unsafe fn layout(&self) {
+        if !matches!(self.page, Page::Read | Page::Manual) {
+            return;
+        }
+        let (_, _, w, h) = area(self.hw);
+        let s = self.scale;
+        let w = (w as f32 / s) as i32;
+        let h = (h as f32 / s) as i32;
+        let mv = |id, r: Area| {
+            let n = |v: i32| (v as f32 * s) as i32;
+            MoveWindow(self.item(id), n(r.0), n(r.1), n(r.2), n(r.3), 1);
+        };
+        let flip = self.page == Page::Read;
+        let l = if flip { 72 } else { 71 };
+        let r = if flip { 71 } else { 72 };
+        if w >= 670 {
+            let a = (w - 54) / 2;
+            mv(l, (18, 14, a, 28));
+            mv(r, (36 + a, 14, a, 28));
+            mv(l + 2, (18, 46, a, h - 116));
+            mv(r + 2, (36 + a, 46, a, h - 116));
+        } else {
+            let a = (h - 140) / 2;
+            mv(l, (14, 8, w - 28, 26));
+            mv(l + 2, (14, 36, w - 28, a));
+            mv(r, (14, 42 + a, w - 28, 26));
+            mv(r + 2, (14, 70 + a, w - 28, a));
+        }
+        mv(30, (16, h - 58, (w - 309).max(1), 48));
+        mv(44, (w - 279, h - 55, 120, 40));
+        mv(45, (w - 144, h - 55, 126, 40));
+    }
+}
+
+struct App {
+    home: HWND,
+    bar: HWND,
+    cover: HWND,
+    picker: HWND,
+    icon: HICON,
+    form: Option<Form>,
+    cfg: Config,
+    worker: Worker,
+    mode: Mode,
+    status: String,
+    hot: usize,
+    buttons: Vec<(usize, Area)>,
+    bar_buttons: Vec<(usize, Area)>,
+    bounds: Area,
+    drag: Option<POINT>,
+    cursor: POINT,
+    original: bool,
+    retry: bool,
+    last_capture: Instant,
+    capture: crate::capture::Capture,
+    still: Instant,
+    changed_since: Instant,
+    last_scan: Instant,
+    verify_scroll: Option<Instant>,
+    hash: Vec<u32>,
+    dirty: bool,
+    busy: bool,
+    sample: Option<Arc<Frame>>,
+    last: Option<Arc<Frame>>,
+    lines: Vec<Line>,
+    visible: Vec<Line>,
+    painted: Vec<Line>,
+    snap: Option<Arc<Frame>>,
+    deadline: Option<(Instant, usize)>,
+    bar_pos: Option<(i32, i32)>,
+    bar_drag: Option<POINT>,
+    started: bool,
+}
+impl App {
+    unsafe fn new(root: &Path, icon: HICON, testing: bool) -> Self {
+        let home = window("一键屏译", WS_OVERLAPPEDWINDOW, 0, 1026, 670);
+        let ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+        let cover = window(
+            "一键屏译 · 中文",
+            WS_POPUP,
+            ex | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED,
+            1,
+            1,
+        );
+        let bar = window("一键屏译 · 控制", WS_POPUP, ex | WS_EX_NOACTIVATE, 1, 1);
+        let picker = window("拖动鼠标选出要翻译的地方", WS_POPUP, ex, 1, 1);
+        SetLayeredWindowAttributes(cover, paint::CLEAR, 255, LWA_COLORKEY);
+        SetWindowDisplayAffinity(cover, WDA_EXCLUDEFROMCAPTURE);
+        SetWindowDisplayAffinity(bar, WDA_EXCLUDEFROMCAPTURE);
+        SetWindowDisplayAffinity(home, WDA_EXCLUDEFROMCAPTURE);
+        let pref = 2u32;
+        DwmSetWindowAttribute(
+            home,
+            DWMWA_WINDOW_CORNER_PREFERENCE as _,
+            (&pref as *const u32).cast(),
+            4,
+        );
+        let cfg = if testing {
+            Config::default()
+        } else {
+            Config::load()
+        };
+        let mut status = if cfg.local() {
+            "不用联网，点一下就能翻译。"
+        } else {
+            "正在使用联网翻译。"
+        };
+        if !testing && !set_keys(home, &cfg.keys) {
+            status = "有快捷键被占用，仍可用鼠标翻译。"
+        }
+        let now = Instant::now();
+        let app = Self {
+            home,
+            bar,
+            cover,
+            picker,
+            icon,
+            form: None,
+            cfg,
+            worker: Worker::start(root.into()),
+            mode: Mode::Idle,
+            status: status.into(),
+            hot: 0,
+            buttons: vec![],
+            bar_buttons: vec![],
+            bounds: (0, 0, 1, 1),
+            drag: None,
+            cursor: zeroed(),
+            original: false,
+            retry: false,
+            last_capture: now,
+            capture: Default::default(),
+            still: now,
+            changed_since: now,
+            last_scan: now,
+            verify_scroll: None,
+            hash: vec![],
+            dirty: false,
+            busy: false,
+            sample: None,
+            last: None,
+            lines: vec![],
+            visible: vec![],
+            painted: vec![],
+            snap: None,
+            deadline: None,
+            bar_pos: None,
+            bar_drag: None,
+            started: false,
+        };
+        if !testing {
+            app.tray(NIM_ADD);
+            SetTimer(home, 1, 55, None);
+        }
+        app
+    }
+    unsafe fn tray(&self, action: u32) {
+        let mut d: NOTIFYICONDATAW = zeroed();
+        d.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        d.hWnd = self.home;
+        d.uID = 1;
+        d.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        d.uCallbackMessage = TRAY;
+        d.hIcon = self.icon;
+        for (a, b) in d.szTip.iter_mut().zip(wide("一键屏译 · 点击打开")) {
+            *a = b;
+        }
+        Shell_NotifyIconW(action, &d);
+    }
+    unsafe fn say(&mut self, s: &str) {
+        self.status = s.to_string();
+        redraw(self.home);
+        redraw(self.bar);
+    }
+    unsafe fn stop(&mut self, restore: bool) {
+        self.worker.interrupt();
+        self.deadline = None;
+        self.verify_scroll = None;
+        self.busy = false;
+        self.dirty = false;
+        self.mode = Mode::Idle;
+        self.lines.clear();
+        self.visible.clear();
+        self.painted.clear();
+        self.snap = None;
+        self.sample = None;
+        self.last = None;
+        self.capture = Default::default();
+        self.hash.clear();
+        self.original = false;
+        self.retry = false;
+        self.bar_pos = None;
+        self.drag = None;
+        self.bar_drag = None;
+        self.started = false;
+        for h in [self.bar, self.cover, self.picker] {
+            ShowWindow(h, SW_HIDE);
+        }
+        if matches!(self.form.as_ref().map(|f| f.page), Some(Page::Read)) {
+            self.form = None
+        }
+        self.say("已停止翻译。");
+        if restore {
+            show(self.home)
+        }
+    }
+    unsafe fn begin(&mut self, operation: usize) {
+        if !self.cfg.local() && crate::engine::Server::remote(&self.cfg).is_err() {
+            self.settings(Page::Settings);
+            return;
+        }
+        let bounds = monitor(false);
+        let before = GetForegroundWindow();
+        self.stop(false);
+        self.form = None;
+        self.bounds = bounds;
+        ShowWindow(self.home, SW_HIDE);
+        if operation == 3 && before != self.home && self.good_window(before) {
+            self.set_mode(Mode::Window(before));
+            return;
+        }
+        self.deadline = Some((Instant::now() + Duration::from_millis(170), operation));
+    }
+    unsafe fn good_window(&self, h: HWND) -> bool {
+        if h.is_null()
+            || IsWindow(h) == 0
+            || IsIconic(h) != 0
+            || h == GetDesktopWindow()
+            || h == GetShellWindow()
+        {
+            return false;
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(h, &mut pid);
+        let mut name = [0u16; 128];
+        let len = GetClassNameW(h, name.as_mut_ptr(), 128);
+        pid != GetCurrentProcessId()
+            && !matches!(
+                String::from_utf16_lossy(&name[..len as usize]).as_str(),
+                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+            )
+    }
+    unsafe fn delayed_start(&mut self, op: usize) {
+        match op {
+            2 => match Frame::grab(self.bounds) {
+                Ok(f) => {
+                    self.snap = Some(Arc::new(f));
+                    self.begin_pick()
+                }
+                Err(s) => self.fail(&s),
+            },
+            3 => {
+                let target = GetForegroundWindow();
+                if self.good_window(target) {
+                    self.set_mode(Mode::Window(target))
+                } else {
+                    self.fail("请先打开要翻译的网页，再点“只翻一个窗口”。")
+                }
+            }
+            _ => self.set_mode(Mode::Screen),
+        }
+    }
+    unsafe fn fail(&mut self, s: &str) {
+        self.stop(true);
+        self.say(s)
+    }
+    unsafe fn begin_pick(&mut self) {
+        let Some(f) = &self.snap else { return };
+        self.worker.interrupt();
+        self.busy = false;
+        self.lines.clear();
+        self.visible.clear();
+        self.mode = Mode::Pick;
+        self.drag = None;
+        self.bounds = f.area;
+        ShowWindow(self.bar, SW_HIDE);
+        ShowWindow(self.cover, SW_HIDE);
+        popup(self.picker, self.bounds);
+        SetForegroundWindow(self.picker);
+        SetFocus(self.picker);
+    }
+    fn selection(&self) -> Area {
+        let Some(a) = self.drag else {
+            return (0, 0, 0, 0);
+        };
+        let b = self.cursor;
+        let x1 = a.x.min(b.x).clamp(0, self.bounds.2);
+        let y1 = a.y.min(b.y).clamp(0, self.bounds.3);
+        let x2 = a.x.max(b.x).clamp(0, self.bounds.2);
+        let y2 = a.y.max(b.y).clamp(0, self.bounds.3);
+        (x1, y1, x2 - x1, y2 - y1)
+    }
+    unsafe fn picked(&mut self) {
+        let (x, y, w, h) = self.selection();
+        self.drag = None;
+        if w < 12 || h < 10 {
+            redraw(self.picker);
+            return;
+        }
+        let Some(full) = &self.snap else { return };
+        let mut data = Vec::with_capacity((w * h * 4) as usize);
+        for row in y..y + h {
+            let i = ((row * full.area.2 + x) * 4) as usize;
+            data.extend_from_slice(&full.data[i..i + (w * 4) as usize]);
+        }
+        self.bounds = (x + full.area.0, y + full.area.1, w, h);
+        let image = Arc::new(Frame {
+            area: self.bounds,
+            data,
+        });
+        ShowWindow(self.picker, SW_HIDE);
+        self.set_mode(Mode::Region);
+        self.last = Some(image.clone());
+        self.submit(Work::Screen(image));
+    }
+    unsafe fn set_mode(&mut self, mode: Mode) {
+        self.mode = mode;
+        self.original = false;
+        self.retry = false;
+        self.dirty = true;
+        self.hash.clear();
+        self.still = Instant::now();
+        self.changed_since = self.still;
+        self.started = false;
+        self.bar_pos = None;
+        if let Mode::Window(w) = mode {
+            if !self.update_window(w) {
+                return;
+            }
+        }
+        if self.bounds.2 <= 0 || self.bounds.3 <= 0 {
+            self.fail("看不到选中的窗口。");
+            return;
+        }
+        if mode != Mode::Region
+            && (SetWindowDisplayAffinity(self.cover, WDA_EXCLUDEFROMCAPTURE) == 0
+                || SetWindowDisplayAffinity(self.bar, WDA_EXCLUDEFROMCAPTURE) == 0)
+        {
+            self.fail("当前桌面不支持持续翻译，请点“只翻一块”。");
+            return;
+        }
+        self.say("正在读屏幕…");
+        self.place_bar();
+    }
+    unsafe fn update_window(&mut self, hw: HWND) -> bool {
+        if IsWindow(hw) == 0 {
+            self.stop(true);
+            return false;
+        }
+        if IsIconic(hw) != 0 || GetForegroundWindow() != hw {
+            if self.busy {
+                self.worker.interrupt();
+                self.busy = false;
+            }
+            self.verify_scroll = None;
+            ShowWindow(self.cover, SW_HIDE);
+            ShowWindow(self.bar, SW_HIDE);
+            self.dirty = true;
+            self.hash.clear();
+            return false;
+        }
+        let (x, y, w, h) = area(hw);
+        let l = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let t = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let a = x.max(l);
+        let b = y.max(t);
+        let r = (x + w).min(l + GetSystemMetrics(SM_CXVIRTUALSCREEN));
+        let d = (y + h).min(t + GetSystemMetrics(SM_CYVIRTUALSCREEN));
+        if r <= a || d <= b {
+            ShowWindow(self.cover, SW_HIDE);
+            return false;
+        }
+        let bounds = (a, b, r - a, d - b);
+        if self.bounds != bounds {
+            self.bounds = bounds;
+            self.bar_pos = None;
+            self.worker.interrupt();
+            self.busy = false;
+            self.dirty = true;
+            self.hash.clear();
+            self.sample = None;
+            self.lines.clear();
+            self.visible.clear();
+            ShowWindow(self.cover, SW_HIDE);
+        }
+        true
+    }
+    unsafe fn place_bar(&mut self) {
+        let scale = GetDpiForWindow(self.bar) as f32 / 96.;
+        let width = if self.mode == Mode::Region { 556 } else { 476 };
+        let (x, y, w, h) = self.bounds;
+        let rc = paint::rect(self.bounds);
+        let mon = MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+        let mut info: MONITORINFO = zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as _;
+        GetMonitorInfoW(mon, &mut info);
+        let a = info.rcWork;
+        let bw = ((width as f32 * scale) as i32).min(a.right - a.left);
+        let bh = (53.0 * scale) as i32;
+        let (l, t) = self.bar_pos.unwrap_or_else(|| {
+            if self.mode == Mode::Region {
+                (
+                    x,
+                    if y + h + bh + 10 < a.bottom {
+                        y + h + 6
+                    } else {
+                        y - bh - 6
+                    },
+                )
+            } else {
+                (
+                    (x + w).min(a.right) - bw - 16,
+                    (y + h).min(a.bottom) - bh - 16,
+                )
+            }
+        });
+        popup(
+            self.bar,
+            (
+                l.clamp(a.left, (a.right - bw).max(a.left)),
+                t.clamp(a.top, (a.bottom - bh).max(a.top)),
+                bw,
+                bh,
+            ),
+        );
+    }
+    unsafe fn submit(&mut self, work: Work) {
+        let work = match work {
+            Work::Screen(f) if matches!(self.mode, Mode::Screen | Mode::Window(_)) => {
+                if let Some(hwnd) = crate::web::browser() {
+                    Work::Browser(f, hwnd)
+                } else {
+                    Work::Screen(f)
+                }
+            }
+            other => other,
+        };
+        let id = self.worker.interrupt();
+        let cfg = if matches!(work, Work::Check) {
+            self.form
+                .as_ref()
+                .map(|f| f.config(&self.cfg))
+                .unwrap_or_else(|| self.cfg.clone())
+        } else {
+            self.cfg.clone()
+        };
+        if let Work::Screen(f) | Work::Browser(f, _) = &work {
+            self.sample = Some(f.clone());
+            self.lines.clear();
+            self.dirty = false;
+            self.last_scan = Instant::now();
+        }
+        self.busy = true;
+        self.retry = false;
+        if self
+            .worker
+            .tx
+            .send(Task {
+                id,
+                config: cfg,
+                work,
+            })
+            .is_err()
+        {
+            self.fail("翻译服务已退出。请重新打开软件。")
+        }
+    }
+    unsafe fn overlay(&mut self) {
+        if matches!(self.mode, Mode::Idle | Mode::Pick) || self.form.is_some() {
+            return;
+        }
+        let old = std::mem::take(&mut self.visible);
+        let (Some(sample), Some(current)) = (&self.sample, &self.last) else {
+            return;
+        };
+        for l in &self.lines {
+            if sample.same(current, l.rect) {
+                self.visible.push(l.clone());
+            }
+        }
+        // The last frame already verified these boxes. A partial reply may contain
+        // only the toolbar, not the body of the page that is still being translated.
+        if self.mode != Mode::Region && (self.busy || self.dirty) {
+            for line in &old {
+                let (x, y, w, h) = line.rect;
+                if !self.visible.iter().any(|l| {
+                    let (a, b, c, d) = l.rect;
+                    x < a + c && a < x + w && y < b + d && b < y + h
+                }) {
+                    self.visible.push(line.clone())
+                }
+            }
+        }
+        if (self.original || self.visible.is_empty()) && self.mode != Mode::Region {
+            ShowWindow(self.cover, SW_HIDE);
+        } else {
+            if self.mode != Mode::Region
+                && self.visible == self.painted
+                && IsWindowVisible(self.cover) != 0
+            {
+                return;
+            }
+            self.painted.clone_from(&self.visible);
+            popup(self.cover, self.bounds);
+            SetWindowPos(
+                self.bar,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            );
+        }
+    }
+    unsafe fn poll(&mut self) {
+        if let Some((at, op)) = self.deadline {
+            if Instant::now() >= at {
+                self.deadline = None;
+                self.delayed_start(op)
+            }
+        }
+        if matches!(self.mode, Mode::Screen | Mode::Window(_))
+            && self.form.is_none()
+            && self.last_capture.elapsed()
+                >= Duration::from_millis(if self.dirty { 58 } else { 105 })
+        {
+            self.last_capture = Instant::now();
+            if let Mode::Window(h) = self.mode {
+                if !self.update_window(h) {
+                    return;
+                }
+            }
+            if IsWindowVisible(self.bar) == 0 {
+                self.place_bar()
+            }
+            let f = match self.capture.frame(
+                self.bounds,
+                self.mode == Mode::Screen,
+                self.last.as_ref(),
+                &self.visible,
+            ) {
+                Ok(f) => f,
+                Err(e) => {
+                    self.fail(&e);
+                    return;
+                }
+            };
+            let sig = if self.last.as_ref().is_some_and(|old| Arc::ptr_eq(old, &f))
+                && !self.hash.is_empty()
+            {
+                self.hash.clone()
+            } else if self.capture.dirty.is_empty() {
+                f.signature()
+            } else {
+                f.update_signature(&self.hash, &self.capture.dirty)
+            };
+            let delta = sig.iter().zip(&self.hash).filter(|(a, b)| a != b).count();
+            let first = self.hash.is_empty();
+            let moved = first || delta > 0;
+            let lost = self
+                .visible
+                .iter()
+                .any(|l| !self.last.as_ref().is_some_and(|old| old.same(&f, l.rect)));
+            let previous = self.last.replace(f.clone());
+            if moved || lost {
+                if let Some(prev) = previous {
+                    prev.track_hint(&f, &mut self.visible, self.capture.shift);
+                }
+                if first || !self.dirty {
+                    self.changed_since = Instant::now();
+                }
+                if first || delta > sig.len() / 12 {
+                    self.still = Instant::now();
+                    // Chromium can publish stale element positions for the first
+                    // frame after a scroll. Check once more even on a static tab.
+                    if !first && delta > sig.len() / 5 {
+                        self.verify_scroll = crate::web::browser()
+                            .map(|_| Instant::now() + Duration::from_millis(780));
+                    }
+                }
+                if !self.dirty {
+                    self.still = Instant::now()
+                }
+                self.dirty = true;
+                if self.busy
+                    && !first
+                    && delta > sig.len() / 5
+                    && self.started
+                    && self.last_scan.elapsed() > Duration::from_millis(230)
+                {
+                    self.worker.interrupt();
+                    self.busy = false;
+                }
+                self.hash = sig;
+                self.overlay();
+            }
+            if !self.busy && self.verify_scroll.is_some_and(|at| Instant::now() >= at) {
+                self.verify_scroll = None;
+                if !self.dirty && crate::web::browser().is_some() {
+                    self.dirty = true;
+                    self.changed_since = Instant::now();
+                }
+            }
+            if !self.busy
+                && self.dirty
+                && (self.still.elapsed()
+                    >= Duration::from_millis(if self.verify_scroll.is_some() {
+                        212
+                    } else {
+                        112
+                    })
+                    || self.changed_since.elapsed() > Duration::from_secs(2))
+                && (!self.started || self.last_scan.elapsed() > Duration::from_millis(330))
+            {
+                self.submit(Work::Screen(f));
+            }
+        }
+        while let Ok((id, msg)) = self.worker.rx.try_recv() {
+            if self.worker.epoch.load(std::sync::atomic::Ordering::Acquire) != id {
+                continue;
+            }
+            match msg {
+                Message::Status(s) => {
+                    self.say(s);
+                    if let Some(f) = &self.form {
+                        if f.page != Page::Read {
+                            f.set(30, s)
+                        }
+                    }
+                }
+                Message::Text(s) => {
+                    if let Some(f) = &self.form {
+                        if f.page == Page::Manual {
+                            f.set(74, &s);
+                        }
+                    }
+                }
+                Message::Lines(v) => {
+                    self.lines = v;
+                    if let Some(f) = self.form.as_ref().filter(|f| f.page == Page::Read) {
+                        self.visible = self
+                            .lines
+                            .iter()
+                            .filter(|l| {
+                                self.sample
+                                    .as_ref()
+                                    .zip(self.last.as_ref())
+                                    .is_some_and(|(a, b)| a.same(b, l.rect))
+                            })
+                            .cloned()
+                            .collect();
+                        for (id, text) in [
+                            (
+                                73,
+                                self.visible
+                                    .iter()
+                                    .map(|l| l.text.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join("\r\n\r\n"),
+                            ),
+                            (
+                                74,
+                                self.visible
+                                    .iter()
+                                    .map(|l| l.translated.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join("\r\n\r\n"),
+                            ),
+                        ] {
+                            use windows_sys::Win32::UI::Controls::{
+                                EM_GETFIRSTVISIBLELINE, EM_GETSEL, EM_LINESCROLL, EM_SETSEL,
+                            };
+                            let ed = f.item(id);
+                            let mut a = 0u32;
+                            let mut b = 0u32;
+                            SendMessageW(
+                                ed,
+                                EM_GETSEL,
+                                (&mut a as *mut u32) as usize,
+                                (&mut b as *mut u32) as isize,
+                            );
+                            let top = SendMessageW(ed, EM_GETFIRSTVISIBLELINE, 0, 0);
+                            f.set(id, &text);
+                            SendMessageW(ed, EM_SETSEL, a as usize, b as isize);
+                            SendMessageW(
+                                ed,
+                                EM_LINESCROLL,
+                                0,
+                                top - SendMessageW(ed, EM_GETFIRSTVISIBLELINE, 0, 0),
+                            );
+                        }
+                    } else {
+                        self.overlay();
+                    }
+                }
+                Message::Done(s) => {
+                    self.busy = false;
+                    if matches!(self.mode, Mode::Screen | Mode::Window(_))
+                        && !self.dirty
+                        && self.form.is_none()
+                    {
+                        self.overlay();
+                    }
+                    self.started = true;
+                    self.retry =
+                        !(s == "翻译完成" || s == "连接成功。" || s.starts_with("还没看到"));
+                    if let Some(f) = &self.form {
+                        if f.page != Page::Read {
+                            f.set(30, &s)
+                        }
+                    }
+                    self.say(&s);
+                    if self.retry && self.mode != Mode::Idle {
+                        self.status = "没译好，点重试".into();
+                    }
+                }
+            }
+        }
+    }
+    unsafe fn settings(&mut self, page: Page) {
+        if page != Page::Read {
+            self.stop(false);
+        }
+        let mut src = vec![];
+        let mut chinese = vec![];
+        if page == Page::Read {
+            if self.visible.is_empty() {
+                self.say("还没有译文");
+                return;
+            }
+            self.dirty = true;
+            ShowWindow(self.cover, SW_HIDE);
+            ShowWindow(self.bar, SW_HIDE);
+            for line in &self.visible {
+                src.push(line.text.as_str());
+                chinese.push(line.translated.as_str());
+            }
+        }
+        self.form = Some(Form::open(
+            page,
+            &self.cfg,
+            &src.join("\r\n\r\n"),
+            &chinese.join("\r\n\r\n"),
+        ));
+    }
+    unsafe fn close_form(&mut self) {
+        if !self.form.as_ref().is_some_and(|f| f.page == Page::Read) {
+            self.worker.interrupt();
+            self.busy = false;
+        }
+        self.form = None;
+        if matches!(self.mode, Mode::Screen | Mode::Region | Mode::Window(_)) {
+            self.place_bar();
+            if self.mode == Mode::Region {
+                self.overlay()
+            } else {
+                self.hash.clear();
+            }
+        } else {
+            show(self.home)
+        }
+    }
+    unsafe fn form_event(&mut self, id: i32, event: u32) {
+        let Some(f) = &self.form else { return };
+        if id == 22 && event == EN_CHANGE && f.page == Page::Settings {
+            f.set(24, "");
+            self.worker.interrupt();
+            self.busy = false;
+            f.set(30, "请核对地址。需要密钥时，请重新填写。");
+            return;
+        }
+        if id == 20 && event == CBN_SELCHANGE {
+            f.remote();
+            return;
+        }
+        if id == 73 && event == EN_CHANGE && f.page == Page::Manual {
+            self.worker.interrupt();
+            self.busy = false;
+            f.set(74, "");
+            f.set(
+                30,
+                if !self.cfg.local() {
+                    "按翻译后发送到联网服务。"
+                } else {
+                    "输入完成后点翻译。"
+                },
+            );
+            return;
+        }
+        if event != 0 {
+            return;
+        }
+        match id {
+            40 | 42 => {
+                let cfg = f.config(&self.cfg);
+                if cfg.mode == 4 && !crate::engine::valid_gguf(&cfg.gguf) {
+                    f.set(30, "请只填 .gguf 文件名，不要填目录。");
+                    return;
+                }
+                if !cfg.local() {
+                    if let Err(s) = crate::engine::Server::remote(&cfg) {
+                        f.set(30, &s);
+                        return;
+                    }
+                }
+                if cfg.keys != self.cfg.keys && !set_keys(self.home, &cfg.keys) {
+                    set_keys(self.home, &self.cfg.keys);
+                    f.set(30, "按键重复或已被占用，请换一个。");
+                    return;
+                }
+                if let Err(e) = cfg.save() {
+                    set_keys(self.home, &self.cfg.keys);
+                    f.set(30, &e);
+                    return;
+                }
+                self.cfg = cfg;
+                self.close_form();
+                self.say("设置已保存。");
+                if id == 42 {
+                    self.settings(Page::Keys)
+                }
+            }
+            41 => self.submit(Work::Check),
+            43 => {
+                for (i, v) in DEFAULT.iter().enumerate() {
+                    f.set(50 + i as i32, v)
+                }
+            }
+            44 => {
+                copy_text(f.hw, &f.get(74));
+                f.set(30, "已复制中文。");
+            }
+            45 => {
+                if f.page == Page::Read {
+                    self.close_form()
+                } else {
+                    let s = f.get(73);
+                    self.submit(Work::Typed(s))
+                }
+            }
+            60..=64 => {
+                let used = (50..55).map(|x| f.get(x)).collect::<HashSet<_>>();
+                let start = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .subsec_millis()
+                    % 11;
+                for i in 0..22 {
+                    let t = format!(
+                        "{}+F{}",
+                        if i < 11 { "Ctrl+Alt" } else { "Ctrl+Shift" },
+                        (i + start) % 11 + 1
+                    );
+                    let (m, k) = hotkey(&t).unwrap();
+                    if !used.contains(&t) && RegisterHotKey(self.home, 720, m, k) != 0 {
+                        UnregisterHotKey(self.home, 720);
+                        f.set(id - 10, &t);
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    unsafe fn action(&mut self, id: usize) {
+        match id {
+            1 | 6 => {
+                if self.mode != Mode::Idle {
+                    self.stop(true)
+                } else {
+                    self.begin(1)
+                }
+            }
+            2 | 3 => self.begin(id),
+            4 => self.settings(Page::Manual),
+            5 => self.settings(Page::Settings),
+            7 => {
+                let i = menu(
+                    self.home,
+                    &[
+                        (2, "只翻一块"),
+                        (3, "只翻一个窗口"),
+                        (4, "输入文字"),
+                        (5, "设置"),
+                    ],
+                );
+                if i != 0 {
+                    self.action(i)
+                }
+            }
+            8 => self.stop(true),
+            9 => {
+                self.original = !self.original;
+                self.overlay();
+                redraw(self.bar);
+            }
+            10 => self.settings(Page::Read),
+            11 => {
+                if let Some(f) = self.last.clone() {
+                    self.submit(Work::Screen(f));
+                }
+            }
+            12 => self.begin_pick(),
+            13 => {
+                self.stop(false);
+                self.tray(NIM_DELETE);
+                PostQuitMessage(0);
+            }
+            14 => {
+                let t = self
+                    .visible
+                    .iter()
+                    .map(|l| l.translated.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\r\n");
+                if !t.is_empty() {
+                    copy_text(self.bar, &t);
+                    self.say("已复制中文");
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl App {
+    unsafe fn draw(&mut self, hw: HWND, canvas: &Canvas) {
+        let c = canvas;
+        let (w, h) = (c.w, c.h);
+        if hw == self.home {
+            self.buttons = c.home(&self.cfg, self.mode != Mode::Idle, &self.status, self.hot);
+        } else if hw == self.cover {
+            if self.mode == Mode::Region {
+                if let Some(f) = &self.last {
+                    c.draw_image(f);
+                    if !self.original {
+                        c.labels(&self.visible)
+                    }
+                }
+            } else {
+                c.overlay(&self.visible);
+            }
+        } else if hw == self.picker {
+            if let Some(f) = &self.snap {
+                c.draw_image(f)
+            }
+            if self.drag.is_some() {
+                let (x, y, r, b) = self.selection();
+                for i in 0..3 {
+                    c.fill((x, y + i, r, 1), 0x7ea01c);
+                    c.fill((x, y + b - i, r, 1), 0x7ea01c);
+                    c.fill((x + i, y, 1, b), 0x7ea01c);
+                    c.fill((x + r - i, y, 1, b), 0x7ea01c);
+                }
+            } else {
+                let tip = ((w - 425) / 2, 17, 425, 48);
+                c.round(tip, 20, DARK, DARK);
+                c.text(
+                    tip,
+                    "按住鼠标拖出方框，松开翻译。按 Esc 取消。",
+                    17,
+                    WHITE,
+                    true,
+                    true,
+                );
+            }
+        } else if hw == self.bar {
+            c.fill((0, 0, w, h), DARK);
+            let width = (w as f32 / c.scale) as i32;
+            self.bar_buttons.clear();
+            let mut right = width - 6;
+            let mut actions = vec![
+                (
+                    8,
+                    if self.mode == Mode::Region {
+                        "关闭"
+                    } else {
+                        "停止翻译"
+                    },
+                    95,
+                ),
+                (
+                    9,
+                    if self.original {
+                        "看中文"
+                    } else {
+                        "看原文"
+                    },
+                    78,
+                ),
+                (10, "看全文", 78),
+            ];
+            if self.mode == Mode::Region {
+                actions.push((12, "重选", 58));
+                actions.push((14, "复制", 58));
+            }
+            if self.retry {
+                actions.push((11, "重试", 61));
+            }
+            for (id, name, len) in actions {
+                let r = (right - len, 6, len, 40);
+                let fill = if self.hot == id {
+                    0xe4f3bb
+                } else if id == 8 {
+                    0xd4ec90
+                } else {
+                    WHITE
+                };
+                c.round(r, 11, fill, fill);
+                c.text(r, name, 16, DARK, id == 8, true);
+                self.bar_buttons
+                    .push((id, (c.n(r.0), c.n(r.1), c.n(len), c.n(40))));
+                right -= len + 5;
+            }
+            let msg = if self.original {
+                "原文"
+            } else if self.retry {
+                "未译完"
+            } else if self.busy {
+                if self.lines.is_empty() {
+                    "翻译中…"
+                } else {
+                    "正在补译"
+                }
+            } else if self.lines.is_empty() {
+                "未发现外文"
+            } else if self.status == "已复制中文" {
+                "已复制"
+            } else {
+                "中文"
+            };
+            c.text(
+                (4, 6, right - 7, 40),
+                &format!("⠿  {msg}"),
+                15,
+                WHITE,
+                false,
+                true,
+            );
+        } else {
+            c.fill((0, 0, w, h), GREY)
+        }
+    }
+    fn hit(&self, hw: HWND, p: POINT) -> usize {
+        let list = if hw == self.bar {
+            &self.bar_buttons
+        } else {
+            &self.buttons
+        };
+        list.iter()
+            .find(|(_, r)| inside(*r, p.x, p.y))
+            .map(|(id, _)| *id)
+            .unwrap_or(0)
+    }
+    unsafe fn process(&mut self, hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        let pt = POINT {
+            x: lp as i16 as i32,
+            y: (lp >> 16) as i16 as i32,
+        };
+        let in_form = self.form.as_ref().is_some_and(|f| f.hw == hw);
+        match msg {
+            WM_ERASEBKGND => return Some(1),
+            WM_PAINT => {
+                let mut ps = zeroed();
+                let base = BeginPaint(hw, &mut ps);
+                let (_, _, w, h) = area(hw);
+                if w > 0 && h > 0 {
+                    let scale = if hw == self.home || hw == self.bar {
+                        GetDpiForWindow(hw) as f32 / 96.0
+                    } else {
+                        1.
+                    };
+                    let c = Canvas::new(base, w, h, scale);
+                    self.draw(hw, &c);
+                    BitBlt(base, 0, 0, w, h, c.dc, 0, 0, SRCCOPY);
+                }
+                EndPaint(hw, &ps);
+            }
+            WM_GETMINMAXINFO if hw == self.home || in_form => {
+                let info = &mut *(lp as *mut MINMAXINFO);
+                let scale = GetDpiForWindow(hw) as f32 / 96.;
+                info.ptMinTrackSize = POINT {
+                    x: (464. * scale) as i32,
+                    y: (430. * scale) as i32,
+                };
+            }
+            WM_DPICHANGED if hw == self.home || in_form => {
+                let r = *(lp as *const RECT);
+                SetWindowPos(
+                    hw,
+                    null_mut(),
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                redraw(hw);
+            }
+            WM_SIZE => {
+                if let Some(f) = self.form.as_ref().filter(|f| f.hw == hw) {
+                    f.layout()
+                }
+                redraw(hw);
+            }
+            WM_TIMER if hw == self.home => self.poll(),
+            WM_COMMAND if in_form => self.form_event((wp & 65535) as i32, (wp >> 16) as u32),
+            WM_HOTKEY => {
+                let id = wp as i32 - BASE;
+                if self.form.as_ref().is_some_and(|f| f.page == Page::Keys) {
+                    return Some(0);
+                }
+                match id {
+                    0 => self.action(6),
+                    1 => self.action(2),
+                    2 => {
+                        if matches!(self.mode,Mode::Window(h) if h==GetForegroundWindow()) {
+                            self.stop(false)
+                        } else {
+                            self.begin(3)
+                        }
+                    }
+                    3 if self.mode != Mode::Idle => self.action(9),
+                    4 if self.form.is_none() && self.mode != Mode::Idle => self.action(10),
+                    _ => {}
+                }
+            }
+            WM_KEYDOWN => {
+                if wp == VK_ESCAPE as usize {
+                    if in_form {
+                        self.close_form()
+                    } else {
+                        self.stop(true)
+                    }
+                }
+                if hw == self.home && (wp == VK_RETURN as usize || wp == VK_SPACE as usize) {
+                    self.action(6)
+                }
+            }
+            WM_LBUTTONDOWN if hw == self.picker => {
+                self.drag = Some(pt);
+                self.cursor = pt;
+                SetCapture(hw);
+                redraw(hw);
+            }
+            WM_LBUTTONUP if hw == self.picker => {
+                self.cursor = pt;
+                ReleaseCapture();
+                self.picked();
+            }
+            WM_RBUTTONUP if hw == self.picker => self.stop(true),
+            WM_MOUSEMOVE if hw == self.picker => {
+                self.cursor = pt;
+                SetCursor(LoadCursorW(null_mut(), IDC_CROSS));
+                if self.drag.is_some() {
+                    redraw(hw)
+                }
+            }
+            WM_LBUTTONDOWN if hw == self.bar || hw == self.home => {
+                let id = self.hit(hw, pt);
+                if id != 0 {
+                    self.hot = 0;
+                    self.action(id)
+                } else if hw == self.bar {
+                    self.bar_drag = Some(pt);
+                    SetCapture(hw);
+                }
+            }
+            WM_MOUSEMOVE if hw == self.bar || hw == self.home => {
+                if let Some(p) = self.bar_drag.filter(|_| hw == self.bar) {
+                    let mut cursor = zeroed();
+                    GetCursorPos(&mut cursor);
+                    self.bar_pos = Some((cursor.x - p.x, cursor.y - p.y));
+                    self.place_bar();
+                } else {
+                    let hot = self.hit(hw, pt);
+                    if hot != 0 {
+                        SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+                    }
+                    if hot != self.hot {
+                        self.hot = hot;
+                        redraw(hw);
+                    }
+                }
+            }
+            WM_LBUTTONUP if hw == self.bar => {
+                self.bar_drag = None;
+                ReleaseCapture();
+            }
+            WM_CLOSE if in_form => self.close_form(),
+            WM_CLOSE if hw == self.home => self.action(13),
+            WM_CLOSE => self.stop(true),
+            TRAY if lp as u32 == WM_LBUTTONUP => {
+                if let Some(f) = &self.form {
+                    show(f.hw)
+                } else {
+                    show(self.home)
+                }
+            }
+            TRAY if lp as u32 == WM_RBUTTONUP => {
+                let id = menu(
+                    self.home,
+                    &[
+                        (8, "打开主页并停止翻译"),
+                        (1, "开始或停止翻译"),
+                        (2, "只翻一块"),
+                        (5, "设置"),
+                        (13, "退出一键屏译"),
+                    ],
+                );
+                if id != 0 {
+                    self.action(id)
+                }
+            }
+            WAKE => {
+                if let Some(f) = &self.form {
+                    show(f.hw)
+                } else {
+                    show(self.home)
+                }
+            }
+            WM_DISPLAYCHANGE if hw == self.home => {
+                if self.mode != Mode::Idle {
+                    self.stop(true)
+                }
+            }
+            _ => return None,
+        }
+        Some(0)
+    }
+}
+unsafe extern "system" fn proc_fn(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let result = APP.with(|cell| {
+        cell.try_borrow_mut()
+            .ok()
+            .and_then(|mut slot| slot.as_mut().and_then(|a| a.process(hw, msg, wp, lp)))
+    });
+    result.unwrap_or_else(|| DefWindowProcW(hw, msg, wp, lp))
+}
+pub unsafe fn run(root: &Path, preview: Option<&Path>) -> Result<()> {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    let name = wide(CLASS);
+    let mutex = CreateMutexW(
+        null(),
+        0,
+        wide(if preview.is_some() {
+            r"Local\OneKeyRustPreview"
+        } else {
+            r"Local\OneKeyRustHome"
+        })
+        .as_ptr(),
+    );
+    if GetLastError() == ERROR_ALREADY_EXISTS {
+        let other = FindWindowW(name.as_ptr(), wide("一键屏译").as_ptr());
+        if !other.is_null() {
+            PostMessageW(other, WAKE, 0, 0);
+        }
+        return Ok(());
+    }
+    let mut icon = LoadImageW(
+        null_mut(),
+        wide(&root.join("icon.ico").to_string_lossy()).as_ptr(),
+        IMAGE_ICON,
+        32,
+        32,
+        LR_LOADFROMFILE,
+    );
+    if icon.is_null() {
+        icon = LoadIconW(null_mut(), IDI_APPLICATION);
+    }
+    let wc = WNDCLASSW {
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(proc_fn),
+        hInstance: GetModuleHandleW(null()),
+        hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+        hIcon: icon,
+        lpszClassName: name.as_ptr(),
+        ..zeroed()
+    };
+    if RegisterClassW(&wc) == 0 {
+        return Err("创建窗口失败".into());
+    }
+    if let Some(folder) = preview {
+        let dc = GetDC(null_mut());
+        for (w, h) in [(1010, 630), (466, 410), (1300, 820)] {
+            let c = Canvas::new(dc, w, h, 1.);
+            let buttons = c.home(&Config::default(), false, "不用联网，点一下就能翻译。", 0);
+            if !buttons.iter().any(|(id, _)| *id == 6) {
+                return Err("未找到翻译按钮".into());
+            }
+            c.save(&folder.join(format!("home-{w}.png")))?;
+        }
+        let mut app = App::new(root, icon, true);
+        let check_window = Canvas::new(dc, 1010, 630, 1.);
+        app.draw(app.home, &check_window);
+        if app.hit(app.home, POINT { x: 600, y: 335 }) != 6 {
+            return Err("开始翻译按钮无效".into());
+        }
+        app.process(app.home, WM_LBUTTONDOWN, 0, 600 + 335 * 65536);
+        if app.deadline.is_none() {
+            return Err("点击开始翻译未生效".into());
+        }
+        app.stop(false);
+        let affinity = SetWindowDisplayAffinity(app.cover, WDA_EXCLUDEFROMCAPTURE) != 0;
+        let frame = Arc::new(Frame::png(&root.join("sample.png"))?);
+        let (.., w, h) = frame.area;
+        let task = Task {
+            id: app.worker.interrupt(),
+            work: Work::Screen(frame.clone()),
+            config: Config::default(),
+        };
+        let id = task.id;
+        app.worker.tx.send(task).map_err(|_| "自检失败")?;
+        let mut stages = 0;
+        loop {
+            let (which, msg) = app
+                .worker
+                .rx
+                .recv_timeout(Duration::from_secs(80))
+                .map_err(|_| "等待结果超时")?;
+            if which != id {
+                continue;
+            }
+            match msg {
+                Message::Lines(lines) => {
+                    app.visible = lines;
+                    stages += 1
+                }
+                Message::Done(_) => break,
+                _ => {}
+            }
+        }
+        if app.visible.is_empty() {
+            return Err("没有收到译文".into());
+        }
+        let screen = Canvas::new(dc, w, h, 1.);
+        screen.draw_image(&frame);
+        let layer = Canvas::new(dc, w, h, 1.);
+        layer.overlay(&app.visible);
+        let mut drawn = 0;
+        for b in &app.visible {
+            let (x, y, _, _) = b.rect;
+            if GetPixel(layer.dc, x, y) != paint::CLEAR {
+                drawn += 1;
+            }
+        }
+        if drawn == 0 {
+            return Err("译文层为空".into());
+        }
+        screen.labels(&app.visible);
+        screen.save(&folder.join("read.png"))?;
+        let bar = Canvas::new(dc, 476, 53, 1.);
+        app.mode = Mode::Screen;
+        app.lines = app.visible.clone();
+        app.draw(app.bar, &bar);
+        bar.save(&folder.join("bar.png"))?;
+        if app.hit(app.bar, POINT { x: 425, y: 20 }) != 8 {
+            return Err("停止按钮无效".into());
+        }
+        let mut log = format!("affinity={affinity}, updates={stages}, visible={drawn}\n");
+        for line in &app.visible {
+            log += &format!("{} → {}\n", line.text, line.translated)
+        }
+        app.stop(false);
+        if app.mode != Mode::Idle || app.busy || !app.visible.is_empty() {
+            return Err("停止操作失败".into());
+        }
+        log += "start, overlay and stop checks passed\n";
+        std::fs::write(folder.join("check.txt"), log).map_err(|e| e.to_string())?;
+        ReleaseDC(null_mut(), dc);
+        CloseHandle(mutex);
+        return Ok(());
+    }
+    let app = App::new(root, icon, false);
+    let home = app.home;
+    if home.is_null() || app.bar.is_null() || app.cover.is_null() {
+        return Err("无法启动显示窗口。".into());
+    }
+    APP.with(|s| *s.borrow_mut() = Some(app));
+    show(home);
+    let mut msg = zeroed();
+    while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+        let form = APP.with(|s| {
+            s.borrow()
+                .as_ref()
+                .and_then(|a| a.form.as_ref().map(|f| (f.hw, f.page)))
+        });
+        if let Some((hw, page)) = form {
+            if msg.message == WM_KEYDOWN {
+                if msg.wParam == VK_ESCAPE as usize {
+                    PostMessageW(hw, WM_CLOSE, 0, 0);
+                    continue;
+                }
+                if page == Page::Manual
+                    && msg.wParam == VK_RETURN as usize
+                    && GetKeyState(VK_CONTROL as i32) < 0
+                {
+                    PostMessageW(hw, WM_COMMAND, 45, 0);
+                    continue;
+                }
+            }
+            if IsDialogMessageW(hw, &msg) != 0 {
+                continue;
+            }
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    APP.with(|s| {
+        s.borrow_mut().take();
+    });
+    CloseHandle(mutex);
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn shortcuts() {
+        for k in DEFAULT {
+            assert!(hotkey(k).is_some())
+        }
+        assert!(hotkey("Ctrl+Alt+V+W").is_none());
+        assert!(hotkey("F8").is_some());
+        assert!(hotkey("F25").is_none());
+    }
+}
