@@ -240,6 +240,47 @@ pub fn valid_gguf(file: &str) -> bool {
         && !file.contains(['/', '\\', ':', '"', '<', '>', '|', '?', '*', ','])
         && !file.chars().any(char::is_control)
 }
+// Use the backend's own device numbering. Do not guess Vulkan0 from the
+// desktop adapter: multi-GPU and remote sessions can have a different order.
+fn can_place_embeddings(devices: &str) -> bool {
+    devices.lines().any(|line| {
+        let Some(gpu) = line.trim().strip_prefix("Vulkan0: NVIDIA ") else {
+            return false;
+        };
+        gpu.rsplit_once(", ")
+            .and_then(|(_, free)| free.strip_suffix(" MiB free)"))
+            .and_then(|n| n.parse::<u32>().ok())
+            .is_some_and(|free| free >= 4096)
+    })
+}
+fn probe_gpu(dir: &Path, gen: &AtomicU64, id: u64) -> bool {
+    let Ok(mut child) = Command::new(dir.join("llama-server.exe"))
+        .current_dir(dir)
+        .arg("--list-devices")
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(2) && gen.load(Ordering::Relaxed) == id {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                return child.wait_with_output().is_ok_and(|o| {
+                    o.status.success() && can_place_embeddings(&String::from_utf8_lossy(&o.stdout))
+                })
+            }
+            Ok(None) => sleep(Duration::from_millis(15)),
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    false
+}
 impl Engine {
     pub fn alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
@@ -256,6 +297,28 @@ impl Engine {
         };
         if !dir.join(&weights).is_file() {
             return Err("缺少模型。请运行下载脚本，或在设置里选择其他模型。".into());
+        }
+        // The app already has a bounded translation cache. Retaining an
+        // additional prompt history for independent screen lines wastes RAM.
+        let bundled = matches!(model, "Hy-MT2-1.8B" | "Hy-MT3-1.8B");
+        if bundled && probe_gpu(&dir, gen, id) {
+            if let Ok(engine) = Self::start_server(&dir, gen, id, model, &weights, true) {
+                return Ok(engine);
+            }
+        }
+        // Retain normal tensor placement for CPU, other GPUs and custom GGUFs.
+        Self::start_server(&dir, gen, id, model, &weights, false)
+    }
+    fn start_server(
+        dir: &Path,
+        gen: &AtomicU64,
+        id: u64,
+        model: &str,
+        weights: &str,
+        gpu: bool,
+    ) -> Result<Self> {
+        if gen.load(Ordering::Relaxed) != id {
+            return Err("已停止".into());
         }
         let port = TcpListener::bind(("127.0.0.1", 0))
             .and_then(|s| s.local_addr())
@@ -283,11 +346,22 @@ impl Engine {
             tls: false,
             direct: true,
         };
-        let mut child = Command::new(dir.join("llama-server.exe"))
-            .current_dir(&dir)
+        let mut cmd = Command::new(dir.join("llama-server.exe"));
+        if gpu {
+            // Avoid keeping a second, file-backed copy of all uploaded weights
+            // resident on Windows. Leave context and precision unchanged.
+            cmd.args([
+                "--load-mode",
+                "none",
+                "--override-tensor",
+                "token_embd.weight=Vulkan0",
+            ]);
+        }
+        let mut child = cmd
+            .current_dir(dir)
             .args([
                 "--model",
-                &weights,
+                weights,
                 "--alias",
                 model,
                 "--host",
@@ -300,6 +374,12 @@ impl Engine {
                 "4",
                 "--ctx-size",
                 "8192",
+                "--cache-ram",
+                "0",
+                "--batch-size",
+                "512",
+                "--ubatch-size",
+                "256",
                 "--n-gpu-layers",
                 "99",
                 "--threads",
@@ -358,6 +438,19 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_offload_on_supported_devices_with_headroom() {
+        assert!(can_place_embeddings("Available devices:\r\n  Vulkan0: NVIDIA GeForce RTX 4080 (16264 MiB, 15282 MiB free)\r\n"));
+        for s in [
+            "",
+            "Vulkan0: NVIDIA test (8192 MiB, 4095 MiB free)",
+            "Vulkan0: Intel Integrated (8192 MiB, 8100 MiB free)",
+            "Vulkan1: NVIDIA RTX (8192 MiB, 8192 MiB free)",
+            "Vulkan0: NVIDIA RTX (unknown)",
+        ] {
+            assert!(!can_place_embeddings(s));
+        }
+    }
     use crate::translate;
     use serde_json::json;
     use std::io::{BufRead, BufReader, Read, Write};

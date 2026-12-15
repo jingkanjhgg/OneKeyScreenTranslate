@@ -154,6 +154,9 @@ impl Pipeline {
                         return Err("请切回网页。".into());
                     }
                     let lines = if page.direct {
+                        if let Some(ocr) = &mut self.ocr {
+                            ocr.forget_frame();
+                        }
                         emit(Message::Status("已读取网页原文"));
                         page.lines
                     } else {

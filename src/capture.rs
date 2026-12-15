@@ -198,7 +198,7 @@ impl Capture {
     ) -> crate::Result<Arc<Frame>> {
         self.shift = 0;
         self.dirty.clear();
-        let fallback = || Frame::grab(area).map(Arc::new);
+        let fallback = || Frame::grab(area, previous);
         if !full || self.retry.is_some_and(|t| Instant::now() < t) {
             return fallback();
         }

@@ -4,6 +4,7 @@ use std::{
     mem::zeroed,
     path::Path,
     ptr::null_mut,
+    sync::Arc,
 };
 use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, System::LibraryLoader::*};
 pub type Area = (i32, i32, i32, i32);
@@ -21,7 +22,18 @@ pub struct Line {
     pub height: i32,
 }
 impl Frame {
-    pub fn grab(area: Area) -> Result<Self> {
+    // The DIB is valid only until DeleteObject. Compare it in place before
+    // allocating another full 4K frame, including pixels outside OCR regions.
+    fn from_dib(area: Area, bytes: &[u8], previous: Option<&Arc<Self>>) -> Arc<Self> {
+        if let Some(prev) = previous.filter(|prev| prev.area == area && prev.data == bytes) {
+            return Arc::clone(prev);
+        }
+        Arc::new(Self {
+            area,
+            data: bytes.to_vec(),
+        })
+    }
+    pub fn grab(area: Area, previous: Option<&Arc<Self>>) -> Result<Arc<Self>> {
         unsafe {
             let (x, y, w, h) = area;
             if w <= 0 || h <= 0 || w as i64 * h as i64 > 48_000_000 {
@@ -43,20 +55,18 @@ impl Frame {
             let prev = SelectObject(dc, bmp);
             let good = !bytes.is_null() && BitBlt(dc, 0, 0, w, h, desktop, x, y, SRCCOPY) != 0;
             GdiFlush();
-            let data = if good {
-                std::slice::from_raw_parts(bytes as *const u8, (w * h * 4) as usize).to_vec()
-            } else {
-                vec![]
-            };
+            let frame = good.then(|| {
+                Self::from_dib(
+                    area,
+                    std::slice::from_raw_parts(bytes as *const u8, (w * h * 4) as usize),
+                    previous,
+                )
+            });
             SelectObject(dc, prev);
             DeleteObject(bmp);
             DeleteDC(dc);
             ReleaseDC(null_mut(), desktop);
-            if good {
-                Ok(Self { area, data })
-            } else {
-                Err("无法读取屏幕，请重新打开网页。".into())
-            }
+            frame.ok_or_else(|| "无法读取屏幕，请重新打开网页。".into())
         }
     }
     pub fn png(path: &Path) -> Result<Self> {
@@ -531,6 +541,9 @@ impl Reader {
         }
         self.previous = Some((f, lines.clone()));
         Ok(paragraphs(lines))
+    }
+    pub fn forget_frame(&mut self) {
+        self.previous = None;
     }
     pub fn read(&mut self, frame: &Frame) -> Result<Vec<Line>> {
         self.read_raw(frame).map(paragraphs)
@@ -1136,6 +1149,21 @@ pub fn reading_order(lines: &mut [Line]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn share_only_identical_captures_at_same_position() {
+        let area = (10, 35, 2, 1);
+        let mut pixels = [42; 8];
+        let a = Frame::from_dib(area, &pixels, None);
+        let b = Frame::from_dib(area, &pixels, Some(&a));
+        assert!(Arc::ptr_eq(&a, &b));
+        let moved = Frame::from_dib((11, 35, 2, 1), &pixels, Some(&a));
+        assert!(!Arc::ptr_eq(&a, &moved));
+        pixels[6] = 1;
+        let changed = Frame::from_dib(area, &pixels, Some(&a));
+        assert!(!Arc::ptr_eq(&a, &changed));
+        assert_eq!(a.data[6], 42);
+        assert_eq!(changed.data[6], 1);
+    }
     #[test]
     fn detect_small_changes() {
         let f = Frame {

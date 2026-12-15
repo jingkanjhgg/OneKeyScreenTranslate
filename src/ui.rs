@@ -703,7 +703,6 @@ impl App {
         };
         if !testing {
             app.tray(NIM_ADD);
-            SetTimer(home, 1, 55, None);
         }
         app
     }
@@ -792,9 +791,7 @@ impl App {
         if restore && !self.background {
             show(self.home)
         }
-        if self.background {
-            self.schedule_standby();
-        }
+        self.schedule_standby();
     }
     unsafe fn begin(&mut self, operation: usize) {
         if !self.cfg.local() && crate::engine::Server::remote(&self.cfg).is_err() {
@@ -838,9 +835,9 @@ impl App {
     }
     unsafe fn delayed_start(&mut self, op: usize) {
         match op {
-            2 => match Frame::grab(self.bounds) {
+            2 => match Frame::grab(self.bounds, None) {
                 Ok(f) => {
-                    self.snap = Some(Arc::new(f));
+                    self.snap = Some(f);
                     self.begin_pick()
                 }
                 Err(s) => self.fail(&s),
@@ -1313,9 +1310,9 @@ impl App {
     unsafe fn settings(&mut self, page: Page) {
         if page != Page::Read {
             self.background = false;
+            self.stop(false);
             KillTimer(self.home, STANDBY);
             SetTimer(self.home, 1, 55, None);
-            self.stop(false);
         }
         let mut src = vec![];
         let mut chinese = vec![];
@@ -1353,6 +1350,7 @@ impl App {
                 self.hash.clear();
             }
         } else {
+            self.schedule_standby();
             show(self.home)
         }
     }
