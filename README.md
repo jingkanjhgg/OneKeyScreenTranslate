@@ -2,7 +2,7 @@
 
 把电脑屏幕上的外文翻成简体中文，显示在原文所在的位置。适合看新闻、逛国外商店、读外文教程。滚动网页后停一下，程序会继续翻译新内容。
 
-**[下载 Windows 版](https://github.com/jingkanjhgg/OneKeyScreenTranslate/releases/download/v2.2.0/OneKeyScreenTranslate-2.2.0-windows-x64.zip)**　·　[所有版本和校验值](https://github.com/jingkanjhgg/OneKeyScreenTranslate/releases)　·　[English](README.en.md)　·　[模型与接口](docs/models.md)　·　[参与开发](CONTRIBUTING.md)
+**[下载 Windows 版](https://github.com/jingkanjhgg/OneKeyScreenTranslate/releases/download/v2.2.2/OneKeyScreenTranslate-2.2.2-windows-x64.zip)**　·　[所有版本和校验值](https://github.com/jingkanjhgg/OneKeyScreenTranslate/releases)　·　[English](README.en.md)　·　[模型与接口](docs/models.md)　·　[参与开发](CONTRIBUTING.md)
 
 ![一键屏译主界面，左侧选择翻译范围，中间是开始翻译按钮](docs/home.png)
 

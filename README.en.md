@@ -2,7 +2,7 @@
 
 Read foreign-language web pages in Simplified Chinese. This Windows app places translated text over the original text, checks for changes while scrolling, and lets you switch back to the source. The user interface is in Chinese.
 
-**[Download Windows x64](https://github.com/jingkanjhgg/OneKeyScreenTranslate/releases/download/v2.2.0/OneKeyScreenTranslate-2.2.0-windows-x64.zip)** · [Releases and checksums](https://github.com/jingkanjhgg/OneKeyScreenTranslate/releases) · [中文](README.md) · [Build from source](CONTRIBUTING.md)
+**[Download Windows x64](https://github.com/jingkanjhgg/OneKeyScreenTranslate/releases/download/v2.2.2/OneKeyScreenTranslate-2.2.2-windows-x64.zip)** · [Releases and checksums](https://github.com/jingkanjhgg/OneKeyScreenTranslate/releases) · [中文](README.md) · [Build from source](CONTRIBUTING.md)
 
 ![Home screen with a Start button and scope controls](docs/home.png)
 
