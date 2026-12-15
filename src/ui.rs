@@ -6,8 +6,8 @@ use crate::{
     wide, Result,
 };
 use std::{
+    cell::Cell,
     cell::RefCell,
-    collections::HashSet,
     mem::zeroed,
     path::Path,
     ptr::{null, null_mut},
@@ -23,7 +23,8 @@ use windows_sys::Win32::{
 const CLASS: &str = "OneKeyScreenTranslateRust";
 const TRAY: u32 = WM_APP + 10;
 const WAKE: u32 = WM_APP + 11;
-const BASE: i32 = 500;
+const STANDBY: usize = 2;
+use crate::hotkeys::{self, set_keys, BASE};
 const GREY: u32 = 0xeef0f1;
 const DARK: u32 = 0x24292d;
 const WHITE: u32 = 0xffffff;
@@ -44,6 +45,8 @@ enum Mode {
     Region,
 }
 struct Form {
+    recording: Cell<Option<usize>>,
+    shortcuts: RefCell<[String; 5]>,
     hw: HWND,
     page: Page,
     font: HFONT,
@@ -91,6 +94,47 @@ unsafe fn show(hw: HWND) {
             SW_SHOW
         },
     );
+    // The shell can override the very first ShowWindow via STARTUPINFO.
+    if IsWindowVisible(hw) == 0 || IsIconic(hw) != 0 {
+        ShowWindow(hw, SW_RESTORE);
+    }
+    SetForegroundWindow(hw);
+    redraw(hw);
+}
+fn fit_to_work_area((x, y, w, h): Area, (left, top, width, height): Area) -> Area {
+    let w = w.clamp(1, width.max(1));
+    let h = h.clamp(1, height.max(1));
+    if x >= left && y >= top && x + w <= left + width && y + h <= top + height {
+        (x, y, w, h)
+    } else {
+        (left + (width - w) / 2, top + (height - h) / 2, w, h)
+    }
+}
+// A second launch may come from another display, or after a display was removed.
+unsafe fn reopen(hw: HWND) {
+    show(hw);
+    let mut rect: RECT = zeroed();
+    if IsZoomed(hw) == 0 && GetWindowRect(hw, &mut rect) != 0 {
+        let current = (
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+        );
+        let target = fit_to_work_area(current, monitor(true));
+        if target != current {
+            SetWindowPos(
+                hw,
+                HWND_TOP,
+                target.0,
+                target.1,
+                target.2,
+                target.3,
+                SWP_SHOWWINDOW,
+            );
+        }
+    }
+    BringWindowToTop(hw);
     SetForegroundWindow(hw);
     redraw(hw);
 }
@@ -170,69 +214,78 @@ unsafe fn window(title: &str, style: u32, ex: u32, w: i32, h: i32) -> HWND {
         null(),
     )
 }
-fn hotkey(s: &str) -> Option<(u32, u32)> {
-    let text = s.to_ascii_uppercase();
-    let mut mods = MOD_NOREPEAT;
-    let mut key = None;
-    for t in text.split('+').map(str::trim) {
-        match t {
-            "CTRL" => mods |= MOD_CONTROL,
-            "ALT" => mods |= MOD_ALT,
-            "SHIFT" => mods |= MOD_SHIFT,
-            "WIN" | "META" => mods |= MOD_WIN,
-            _ => {
-                if key.is_some() {
-                    return None;
-                }
-                key = Some(match t {
-                    "SPACE" => 32,
-                    "BACKSPACE" => 8,
-                    "RETURN" | "ENTER" => 13,
-                    "ESC" => 27,
-                    "TAB" => 9,
-                    "LEFT" => 37,
-                    "UP" => 38,
-                    "RIGHT" => 39,
-                    "DOWN" => 40,
-                    "HOME" => 36,
-                    "END" => 35,
-                    "PGUP" => 33,
-                    "PGDOWN" => 34,
-                    "INSERT" | "INS" => 45,
-                    "DELETE" | "DEL" => 46,
-                    x if x.len() == 1 && x.as_bytes()[0].is_ascii_alphanumeric() => {
-                        x.as_bytes()[0] as u32
-                    }
-                    x if x.starts_with('F') => {
-                        111 + x[1..]
-                            .parse::<u32>()
-                            .ok()
-                            .filter(|v| (1..=24).contains(v))?
-                    }
-                    _ => return None,
-                });
-            }
-        }
-    }
-    Some((mods, key?))
-}
-unsafe fn set_keys(home: HWND, keys: &[String; 5]) -> bool {
-    for i in 0..5 {
-        UnregisterHotKey(home, BASE + i);
-    }
-    let mut ok = true;
-    for (i, s) in keys.iter().enumerate() {
-        if !s.is_empty() {
-            if let Some((m, k)) = hotkey(s) {
-                ok &= RegisterHotKey(home, BASE + i as i32, m, k) != 0
-            } else {
-                ok = false
-            }
-        }
-    }
-    ok
-}
 impl Form {
+    unsafe fn refresh_keys(&self) {
+        for (i, s) in self.shortcuts.borrow().iter().enumerate() {
+            self.set(
+                50 + i as i32,
+                if self.recording.get() == Some(i) {
+                    "请按新键…"
+                } else {
+                    hotkeys::label(s)
+                },
+            );
+        }
+    }
+    unsafe fn record(&self, vk: u16, mods: u32) -> bool {
+        let Some(i) = self.recording.get() else {
+            return false;
+        };
+        if GetForegroundWindow() != self.hw || GetFocus() != self.item(50 + i as i32) {
+            return false;
+        }
+        if matches!(
+            vk,
+            VK_CONTROL
+                | VK_SHIFT
+                | VK_MENU
+                | VK_LWIN
+                | VK_RWIN
+                | VK_LCONTROL
+                | VK_RCONTROL
+                | VK_LSHIFT
+                | VK_RSHIFT
+                | VK_LMENU
+                | VK_RMENU
+        ) {
+            return true;
+        }
+        if vk == VK_ESCAPE && mods == 0 {
+            self.recording.set(None);
+            self.refresh_keys();
+            self.set(30, "已取消这次改键。");
+            return true;
+        }
+        let Some(key) = hotkeys::name(vk, mods) else {
+            self.set(30, "这个键无法单独使用，请换一个键。");
+            return true;
+        };
+        self.recording.set(None);
+        self.shortcuts.borrow_mut()[i] = key.clone();
+        self.refresh_keys();
+        let conflict = self
+            .shortcuts
+            .borrow()
+            .iter()
+            .enumerate()
+            .find_map(|(j, k)| (i != j && hotkeys::parse(k) == hotkeys::parse(&key)).then_some(j));
+        if let Some(j) = conflict {
+            self.set(
+                30,
+                &format!("和“{}”重复，请改一个再保存。", hotkeys::ACTIONS[j]),
+            );
+        } else {
+            self.set(
+                30,
+                &format!(
+                    "{}已选 {}，点“保存”生效。",
+                    hotkeys::ACTIONS[i],
+                    hotkeys::label(&key)
+                ),
+            );
+        }
+        true
+    }
     unsafe fn item(&self, id: i32) -> HWND {
         GetDlgItem(self.hw, id)
     }
@@ -349,9 +402,7 @@ impl Form {
             c.key = self.get(24).trim().into();
             c.glossary = self.get(25);
         } else if self.page == Page::Keys {
-            for i in 0..5 {
-                c.keys[i] = self.get(50 + i as i32).trim().into()
-            }
+            c.keys = self.shortcuts.borrow().clone();
         }
         c
     }
@@ -380,12 +431,16 @@ impl Form {
         );
         let scale = GetDpiForWindow(hw) as f32 / 96.;
         let f = Self {
+            recording: Cell::new(None),
+            shortcuts: RefCell::new(c.keys.clone()),
             hw,
             page,
             scale,
             font: paint::font(((if big { 18. } else { 16. }) * scale) as i32, false),
         };
-        SetWindowDisplayAffinity(hw, WDA_EXCLUDEFROMCAPTURE);
+        if page != Page::Keys {
+            SetWindowDisplayAffinity(hw, WDA_EXCLUDEFROMCAPTURE);
+        }
         match page {
             Page::Settings => {
                 f.label(30, "", (22, 14, 490, 27));
@@ -431,17 +486,14 @@ impl Form {
             Page::Keys => {
                 f.label(
                     30,
-                    "可输入 F8 或 Ctrl+Alt+T，留空可停用。",
-                    (22, 17, 425, 25),
+                    "点中间的按键，再按你想用的键。按 Esc 取消改键。",
+                    (20, 14, 444, 32),
                 );
-                for (i, name) in ["开始或停止", "只翻一块", "翻译窗口", "看原文", "看全文"]
-                    .iter()
-                    .enumerate()
-                {
+                for (i, name) in hotkeys::ACTIONS.iter().enumerate() {
                     let y = 55 + i as i32 * 47;
-                    f.label(70 + i as i32, name, (22, y + 4, 119, 30));
-                    f.edit(50 + i as i32, &c.keys[i], (148, y, 207, 34), ES_AUTOHSCROLL);
-                    f.button(60 + i as i32, "换一个", (363, y, 86, 34));
+                    f.label(70 + i as i32, name, (22, y + 4, 115, 30));
+                    f.button(50 + i as i32, hotkeys::label(&c.keys[i]), (138, y, 221, 35));
+                    f.button(60 + i as i32, "停用", (370, y, 80, 35));
                 }
                 f.button(43, "恢复默认", (22, 313, 147, 41));
                 f.button(40, "保存", (328, 313, 122, 41));
@@ -533,6 +585,8 @@ struct App {
     cover: HWND,
     picker: HWND,
     icon: HICON,
+    taskbar_created: u32,
+    background: bool,
     form: Option<Form>,
     cfg: Config,
     worker: Worker,
@@ -582,7 +636,6 @@ impl App {
         SetLayeredWindowAttributes(cover, paint::CLEAR, 255, LWA_COLORKEY);
         SetWindowDisplayAffinity(cover, WDA_EXCLUDEFROMCAPTURE);
         SetWindowDisplayAffinity(bar, WDA_EXCLUDEFROMCAPTURE);
-        SetWindowDisplayAffinity(home, WDA_EXCLUDEFROMCAPTURE);
         let pref = 2u32;
         DwmSetWindowAttribute(
             home,
@@ -595,13 +648,16 @@ impl App {
         } else {
             Config::load()
         };
-        let mut status = if cfg.local() {
+        let status = if cfg.local() {
             "不用联网，点一下就能翻译。"
         } else {
             "正在使用联网翻译。"
         };
-        if !testing && !set_keys(home, &cfg.keys) {
-            status = "有快捷键被占用，仍可用鼠标翻译。"
+        let mut initial = status.to_owned();
+        if !testing {
+            if let Err(err) = set_keys(home, &cfg.keys) {
+                initial = err;
+            }
         }
         let now = Instant::now();
         let app = Self {
@@ -610,11 +666,13 @@ impl App {
             cover,
             picker,
             icon,
+            taskbar_created: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
+            background: false,
             form: None,
             cfg,
             worker: Worker::start(root.into()),
             mode: Mode::Idle,
-            status: status.into(),
+            status: initial,
             hot: 0,
             buttons: vec![],
             bar_buttons: vec![],
@@ -649,7 +707,7 @@ impl App {
         }
         app
     }
-    unsafe fn tray(&self, action: u32) {
+    unsafe fn tray(&self, action: u32) -> bool {
         let mut d: NOTIFYICONDATAW = zeroed();
         d.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
         d.hWnd = self.home;
@@ -660,7 +718,42 @@ impl App {
         for (a, b) in d.szTip.iter_mut().zip(wide("一键屏译 · 点击打开")) {
             *a = b;
         }
-        Shell_NotifyIconW(action, &d);
+        Shell_NotifyIconW(action, &d) != 0
+    }
+    unsafe fn hide_home(&mut self) {
+        if let Some(f) = &self.form {
+            // Keep unsaved edits accessible and never hide a shortcut recorder.
+            reopen(f.hw);
+            return;
+        }
+        if !self.tray(NIM_MODIFY) && !self.tray(NIM_ADD) {
+            self.say("右下角图标暂时不可用，已缩小到任务栏。");
+            ShowWindow(self.home, SW_MINIMIZE);
+            return;
+        }
+        self.background = true;
+        if self.mode != Mode::Idle || self.deadline.is_some() {
+            self.stop(false);
+        } else {
+            self.schedule_standby();
+        }
+        ShowWindow(self.home, SW_HIDE);
+    }
+    unsafe fn schedule_standby(&self) {
+        KillTimer(self.home, 1);
+        // A quick stop and restart can reuse the loaded model.
+        SetTimer(self.home, STANDBY, 15_000, None);
+    }
+    unsafe fn open_home(&mut self) {
+        if let Some(f) = &self.form {
+            reopen(f.hw);
+            return;
+        }
+        self.background = false;
+        if self.mode != Mode::Idle || self.deadline.is_some() {
+            self.stop(false);
+        }
+        reopen(self.home);
     }
     unsafe fn say(&mut self, s: &str) {
         self.status = s.to_string();
@@ -668,6 +761,7 @@ impl App {
         redraw(self.bar);
     }
     unsafe fn stop(&mut self, restore: bool) {
+        SetWindowDisplayAffinity(self.home, WDA_NONE);
         self.worker.interrupt();
         self.deadline = None;
         self.verify_scroll = None;
@@ -695,8 +789,11 @@ impl App {
             self.form = None
         }
         self.say("已停止翻译。");
-        if restore {
+        if restore && !self.background {
             show(self.home)
+        }
+        if self.background {
+            self.schedule_standby();
         }
     }
     unsafe fn begin(&mut self, operation: usize) {
@@ -707,9 +804,13 @@ impl App {
         let bounds = monitor(false);
         let before = GetForegroundWindow();
         self.stop(false);
+        KillTimer(self.home, STANDBY);
+        SetTimer(self.home, 1, 55, None);
         self.form = None;
         self.bounds = bounds;
         ShowWindow(self.home, SW_HIDE);
+        // Never read our own controls if the tray reopens the UI during capture.
+        SetWindowDisplayAffinity(self.home, WDA_EXCLUDEFROMCAPTURE);
         if operation == 3 && before != self.home && self.good_window(before) {
             self.set_mode(Mode::Window(before));
             return;
@@ -756,6 +857,7 @@ impl App {
         }
     }
     unsafe fn fail(&mut self, s: &str) {
+        self.background = false;
         self.stop(true);
         self.say(s)
     }
@@ -947,17 +1049,12 @@ impl App {
         }
         self.busy = true;
         self.retry = false;
-        if self
-            .worker
-            .tx
-            .send(Task {
-                id,
-                config: cfg,
-                work,
-            })
-            .is_err()
-        {
-            self.fail("翻译服务已退出。请重新打开软件。")
+        if let Err(reason) = self.worker.submit(Task {
+            id,
+            config: cfg,
+            work,
+        }) {
+            self.fail(&reason)
         }
     }
     unsafe fn overlay(&mut self) {
@@ -1215,6 +1312,9 @@ impl App {
     }
     unsafe fn settings(&mut self, page: Page) {
         if page != Page::Read {
+            self.background = false;
+            KillTimer(self.home, STANDBY);
+            SetTimer(self.home, 1, 55, None);
             self.stop(false);
         }
         let mut src = vec![];
@@ -1287,6 +1387,23 @@ impl App {
             return;
         }
         match id {
+            40 if f.page == Page::Keys => {
+                let cfg = f.config(&self.cfg);
+                for i in 0..5 {
+                    if let Err(e) = hotkeys::validate(&cfg.keys, i) {
+                        f.set(30, &e);
+                        return;
+                    }
+                }
+                if let Err(e) = set_keys(self.home, &cfg.keys).and_then(|_| cfg.save_keys()) {
+                    let _ = set_keys(self.home, &self.cfg.keys);
+                    f.set(30, &e);
+                    return;
+                }
+                self.cfg.keys = cfg.keys;
+                self.close_form();
+                self.say("快捷键已保存并生效。");
+            }
             40 | 42 => {
                 let cfg = f.config(&self.cfg);
                 if cfg.mode == 4 && !crate::engine::valid_gguf(&cfg.gguf) {
@@ -1299,13 +1416,7 @@ impl App {
                         return;
                     }
                 }
-                if cfg.keys != self.cfg.keys && !set_keys(self.home, &cfg.keys) {
-                    set_keys(self.home, &self.cfg.keys);
-                    f.set(30, "按键重复或已被占用，请换一个。");
-                    return;
-                }
                 if let Err(e) = cfg.save() {
-                    set_keys(self.home, &self.cfg.keys);
                     f.set(30, &e);
                     return;
                 }
@@ -1318,9 +1429,10 @@ impl App {
             }
             41 => self.submit(Work::Check),
             43 => {
-                for (i, v) in DEFAULT.iter().enumerate() {
-                    f.set(50 + i as i32, v)
-                }
+                f.recording.set(None);
+                *f.shortcuts.borrow_mut() = DEFAULT.map(str::to_owned);
+                f.refresh_keys();
+                f.set(30, "已恢复默认按键，点“保存”生效。");
             }
             44 => {
                 copy_text(f.hw, &f.get(74));
@@ -1334,26 +1446,21 @@ impl App {
                     self.submit(Work::Typed(s))
                 }
             }
-            60..=64 => {
-                let used = (50..55).map(|x| f.get(x)).collect::<HashSet<_>>();
-                let start = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .subsec_millis()
-                    % 11;
-                for i in 0..22 {
-                    let t = format!(
-                        "{}+F{}",
-                        if i < 11 { "Ctrl+Alt" } else { "Ctrl+Shift" },
-                        (i + start) % 11 + 1
-                    );
-                    let (m, k) = hotkey(&t).unwrap();
-                    if !used.contains(&t) && RegisterHotKey(self.home, 720, m, k) != 0 {
-                        UnregisterHotKey(self.home, 720);
-                        f.set(id - 10, &t);
-                        break;
-                    }
-                }
+            50..=54 if f.page == Page::Keys => {
+                let i = (id - 50) as usize;
+                f.recording.set(Some(i));
+                SetFocus(f.item(id));
+                f.refresh_keys();
+                f.set(
+                    30,
+                    &format!("为“{}”按下新键。按 Esc 取消。", hotkeys::ACTIONS[i]),
+                );
+            }
+            60..=64 if f.page == Page::Keys => {
+                f.recording.set(None);
+                f.shortcuts.borrow_mut()[(id - 60) as usize].clear();
+                f.refresh_keys();
+                f.set(30, "点“保存”生效。点击“已停用”可以重新设键。");
             }
             _ => {}
         }
@@ -1361,7 +1468,7 @@ impl App {
     unsafe fn action(&mut self, id: usize) {
         match id {
             1 | 6 => {
-                if self.mode != Mode::Idle {
+                if self.mode != Mode::Idle || self.deadline.is_some() {
                     self.stop(true)
                 } else {
                     self.begin(1)
@@ -1370,6 +1477,7 @@ impl App {
             2 | 3 => self.begin(id),
             4 => self.settings(Page::Manual),
             5 => self.settings(Page::Settings),
+            15 => self.settings(Page::Keys),
             7 => {
                 let i = menu(
                     self.home,
@@ -1377,7 +1485,9 @@ impl App {
                         (2, "只翻一块"),
                         (3, "只翻一个窗口"),
                         (4, "输入文字"),
+                        (15, "快捷键"),
                         (5, "设置"),
+                        (13, "退出一键屏译"),
                     ],
                 );
                 if i != 0 {
@@ -1554,6 +1664,18 @@ impl App {
             y: (lp >> 16) as i16 as i32,
         };
         let in_form = self.form.as_ref().is_some_and(|f| f.hw == hw);
+        if hw == self.home && msg != 0 && msg == self.taskbar_created {
+            // Explorer dropped all tray icons. Keep a visible way back on failure.
+            if !self.tray(NIM_ADD)
+                && !self.tray(NIM_MODIFY)
+                && self.background
+                && self.mode == Mode::Idle
+                && self.deadline.is_none()
+            {
+                self.open_home();
+            }
+            return Some(0);
+        }
         match msg {
             WM_ERASEBKGND => return Some(1),
             WM_PAINT => {
@@ -1599,11 +1721,31 @@ impl App {
                 }
                 redraw(hw);
             }
-            WM_TIMER if hw == self.home => self.poll(),
+            WM_TIMER if hw == self.home && wp == STANDBY => {
+                KillTimer(self.home, STANDBY);
+                if self.mode == Mode::Idle
+                    && self.deadline.is_none()
+                    && !self.busy
+                    && self.form.is_none()
+                {
+                    self.worker.standby();
+                }
+            }
+            WM_TIMER if hw == self.home && wp == 1 => self.poll(),
             WM_COMMAND if in_form => self.form_event((wp & 65535) as i32, (wp >> 16) as u32),
             WM_HOTKEY => {
                 let id = wp as i32 - BASE;
-                if self.form.as_ref().is_some_and(|f| f.page == Page::Keys) {
+                if let Some(f) = self.form.as_ref().filter(|f| f.page == Page::Keys) {
+                    f.record((lp >> 16) as u16, lp as u32 & 15);
+                    return Some(0);
+                }
+                if self.form.as_ref().is_some_and(|f| f.page != Page::Read) {
+                    return Some(0);
+                }
+                if !(0..5).contains(&id)
+                    || hotkeys::parse(&self.cfg.keys[id as usize])
+                        != Some(((lp as u32 & 15) | MOD_NOREPEAT, (lp as u32) >> 16))
+                {
                     return Some(0);
                 }
                 match id {
@@ -1628,6 +1770,10 @@ impl App {
                     } else {
                         self.stop(true)
                     }
+                }
+                if hw == self.home && wp == VK_K as usize && hotkeys::modifiers() == MOD_CONTROL {
+                    self.action(15);
+                    return Some(0);
                 }
                 if hw == self.home && (wp == VK_RETURN as usize || wp == VK_SPACE as usize) {
                     self.action(6)
@@ -1684,37 +1830,28 @@ impl App {
                 ReleaseCapture();
             }
             WM_CLOSE if in_form => self.close_form(),
-            WM_CLOSE if hw == self.home => self.action(13),
+            WM_CLOSE if hw == self.home => self.hide_home(),
             WM_CLOSE => self.stop(true),
-            TRAY if lp as u32 == WM_LBUTTONUP => {
-                if let Some(f) = &self.form {
-                    show(f.hw)
-                } else {
-                    show(self.home)
-                }
-            }
+            TRAY if lp as u32 == WM_LBUTTONUP => self.open_home(),
             TRAY if lp as u32 == WM_RBUTTONUP => {
                 let id = menu(
                     self.home,
                     &[
-                        (8, "打开主页并停止翻译"),
+                        (16, "打开一键屏译"),
                         (1, "开始或停止翻译"),
                         (2, "只翻一块"),
+                        (15, "快捷键"),
                         (5, "设置"),
                         (13, "退出一键屏译"),
                     ],
                 );
-                if id != 0 {
+                if id == 16 {
+                    self.open_home()
+                } else if id != 0 {
                     self.action(id)
                 }
             }
-            WAKE => {
-                if let Some(f) = &self.form {
-                    show(f.hw)
-                } else {
-                    show(self.home)
-                }
-            }
+            WAKE => self.open_home(),
             WM_DISPLAYCHANGE if hw == self.home => {
                 if self.mode != Mode::Idle {
                     self.stop(true)
@@ -1736,22 +1873,46 @@ unsafe extern "system" fn proc_fn(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
 pub unsafe fn run(root: &Path, preview: Option<&Path>) -> Result<()> {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     let name = wide(CLASS);
-    let mutex = CreateMutexW(
-        null(),
-        0,
-        wide(if preview.is_some() {
-            r"Local\OneKeyRustPreview"
-        } else {
-            r"Local\OneKeyRustHome"
-        })
-        .as_ptr(),
-    );
+    let mutex_name = wide(if preview.is_some() {
+        r"Local\OneKeyRustPreview"
+    } else {
+        r"Local\OneKeyRustHome"
+    });
+    let mutex = CreateMutexW(null(), 0, mutex_name.as_ptr());
+    if mutex.is_null() {
+        return Err("无法初始化一键屏译，请重新打开。".into());
+    }
     if GetLastError() == ERROR_ALREADY_EXISTS {
-        let other = FindWindowW(name.as_ptr(), wide("一键屏译").as_ptr());
-        if !other.is_null() {
-            PostMessageW(other, WAKE, 0, 0);
+        CloseHandle(mutex);
+        if preview.is_some() {
+            return Err("界面检查正在运行。".into());
         }
-        return Ok(());
+        // During a quick double launch the mutex can precede the first window.
+        for _ in 0..25 {
+            let other = FindWindowW(name.as_ptr(), wide("一键屏译").as_ptr());
+            if !other.is_null() {
+                let mut pid = 0;
+                GetWindowThreadProcessId(other, &mut pid);
+                if pid != 0 {
+                    AllowSetForegroundWindow(pid);
+                }
+                if SendMessageTimeoutW(
+                    other,
+                    WAKE,
+                    0,
+                    0,
+                    SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                    2500,
+                    null_mut(),
+                ) != 0
+                {
+                    return Ok(());
+                }
+                return Err("一键屏译已在运行，但没有响应。请先退出旧窗口再打开。".into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        return Err("一键屏译正在启动或退出，请稍后再打开。".into());
     }
     let mut icon = LoadImageW(
         null_mut(),
@@ -1781,6 +1942,9 @@ pub unsafe fn run(root: &Path, preview: Option<&Path>) -> Result<()> {
         for (w, h) in [(1010, 630), (466, 410), (1300, 820)] {
             let c = Canvas::new(dc, w, h, 1.);
             let buttons = c.home(&Config::default(), false, "不用联网，点一下就能翻译。", 0);
+            if !buttons.iter().any(|(id, _)| *id == 15) {
+                return Err("未找到快捷键入口".into());
+            }
             if !buttons.iter().any(|(id, _)| *id == 6) {
                 return Err("未找到翻译按钮".into());
             }
@@ -1792,6 +1956,22 @@ pub unsafe fn run(root: &Path, preview: Option<&Path>) -> Result<()> {
         if app.hit(app.home, POINT { x: 600, y: 335 }) != 6 {
             return Err("开始翻译按钮无效".into());
         }
+        if app.hit(app.home, POINT { x: 168, y: 571 }) != 13 {
+            return Err("退出按钮无效".into());
+        }
+        // Exercise the same messages as a registered key without reading the desktop.
+        app.background = true;
+        let (mods, vk) = hotkeys::parse(&app.cfg.keys[0]).ok_or("默认快捷键无效")?;
+        let key = ((vk << 16) | (mods & 15)) as LPARAM;
+        app.process(app.home, WM_HOTKEY, BASE as usize, key);
+        if app.deadline.is_none() {
+            return Err("后台快捷键启动失败".into());
+        }
+        app.process(app.home, WM_HOTKEY, BASE as usize, key);
+        if app.deadline.is_some() || !app.background || IsWindowVisible(app.home) != 0 {
+            return Err("后台停止后窗口意外弹出".into());
+        }
+        app.background = false;
         app.process(app.home, WM_LBUTTONDOWN, 0, 600 + 335 * 65536);
         if app.deadline.is_none() {
             return Err("点击开始翻译未生效".into());
@@ -1806,7 +1986,7 @@ pub unsafe fn run(root: &Path, preview: Option<&Path>) -> Result<()> {
             config: Config::default(),
         };
         let id = task.id;
-        app.worker.tx.send(task).map_err(|_| "自检失败")?;
+        app.worker.submit(task)?;
         let mut stages = 0;
         loop {
             let (which, msg) = app
@@ -1861,7 +2041,7 @@ pub unsafe fn run(root: &Path, preview: Option<&Path>) -> Result<()> {
         if app.mode != Mode::Idle || app.busy || !app.visible.is_empty() {
             return Err("停止操作失败".into());
         }
-        log += "start, overlay and stop checks passed\n";
+        log += "background shortcut toggle and exit hit test passed\nstart, overlay and stop checks passed\n";
         std::fs::write(folder.join("check.txt"), log).map_err(|e| e.to_string())?;
         ReleaseDC(null_mut(), dc);
         CloseHandle(mutex);
@@ -1873,7 +2053,7 @@ pub unsafe fn run(root: &Path, preview: Option<&Path>) -> Result<()> {
         return Err("无法启动显示窗口。".into());
     }
     APP.with(|s| *s.borrow_mut() = Some(app));
-    show(home);
+    reopen(home);
     let mut msg = zeroed();
     while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
         let form = APP.with(|s| {
@@ -1882,6 +2062,17 @@ pub unsafe fn run(root: &Path, preview: Option<&Path>) -> Result<()> {
                 .and_then(|a| a.form.as_ref().map(|f| (f.hw, f.page)))
         });
         if let Some((hw, page)) = form {
+            if page == Page::Keys && matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN) {
+                let recorded = APP.with(|a| {
+                    a.borrow()
+                        .as_ref()
+                        .and_then(|app| app.form.as_ref())
+                        .is_some_and(|f| f.record(msg.wParam as u16, hotkeys::modifiers()))
+                });
+                if recorded {
+                    continue;
+                }
+            }
             if msg.message == WM_KEYDOWN {
                 if msg.wParam == VK_ESCAPE as usize {
                     PostMessageW(hw, WM_CLOSE, 0, 0);
@@ -1912,12 +2103,25 @@ pub unsafe fn run(root: &Path, preview: Option<&Path>) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn restores_windows_to_cursor_display() {
+        let desktop = (-1600, 20, 1600, 860);
+        assert_eq!(
+            fit_to_work_area((600, 100, 1000, 600), desktop),
+            (-1300, 150, 1000, 600)
+        );
+        assert_eq!(
+            fit_to_work_area((-1200, 60, 680, 560), desktop),
+            (-1200, 60, 680, 560)
+        );
+        assert_eq!(fit_to_work_area((0, -300, 1910, 1200), desktop), desktop);
+    }
+    #[test]
     fn shortcuts() {
         for k in DEFAULT {
-            assert!(hotkey(k).is_some())
+            assert!(hotkeys::parse(k).is_some())
         }
-        assert!(hotkey("Ctrl+Alt+V+W").is_none());
-        assert!(hotkey("F8").is_some());
-        assert!(hotkey("F25").is_none());
+        assert!(hotkeys::parse("Ctrl+Alt+V+W").is_none());
+        assert!(hotkeys::parse("F8").is_some());
+        assert!(hotkeys::parse("F25").is_none());
     }
 }

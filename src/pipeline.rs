@@ -34,13 +34,13 @@ pub enum Message {
     Status(&'static str),
 }
 pub struct Worker {
-    pub tx: Sender<Task>,
+    tx: Sender<Option<Task>>,
     pub rx: Receiver<(u64, Message)>,
     pub epoch: Arc<AtomicU64>,
 }
 impl Worker {
     pub fn start(root: PathBuf) -> Self {
-        let (tx, input) = mpsc::channel::<Task>();
+        let (tx, input) = mpsc::channel::<Option<Task>>();
         let (output, rx) = mpsc::channel();
         let epoch = Arc::new(AtomicU64::new(0));
         let gen = epoch.clone();
@@ -53,7 +53,14 @@ impl Worker {
                 cache: Default::default(),
                 browser: None,
             };
-            while let Ok(t) = input.recv() {
+            while let Ok(next) = input.recv() {
+                let Some(t) = next else {
+                    // Release resources on their owning thread, in order with new work.
+                    state.engine = None;
+                    state.ocr = None;
+                    state.browser = None;
+                    continue;
+                };
                 let id = t.id;
                 let current = || gen.load(Ordering::Acquire) == id;
                 if !current() {
@@ -71,6 +78,14 @@ impl Worker {
             }
         });
         Self { tx, rx, epoch }
+    }
+    pub fn submit(&self, task: Task) -> Result<()> {
+        self.tx
+            .send(Some(task))
+            .map_err(|_| "翻译服务已退出。请重新打开软件。".into())
+    }
+    pub fn standby(&self) {
+        let _ = self.tx.send(None);
     }
     pub fn interrupt(&self) -> u64 {
         self.epoch.fetch_add(1, Ordering::AcqRel) + 1

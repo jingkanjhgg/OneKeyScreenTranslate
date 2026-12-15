@@ -267,7 +267,7 @@ impl Canvas {
             .enumerate()
             {
                 let top = if i == 4 { h - 81 } else { 132 + 53 * i as i32 };
-                let r = (28, top, 179, 46);
+                let r = (28, top, if i == 4 { 94 } else { 179 }, 46);
                 if i == 0 || hot == i + 1 {
                     self.round(r, 10, WHITE, 0xe2e5e6);
                 }
@@ -275,7 +275,23 @@ impl Canvas {
                     self.round((28, top + 4, 4, 38), 2, 0x94ac42, 0x94ac42)
                 }
                 if i == 4 {
-                    self.fill((33, top - 9, 163, 1), 0xd5d9da)
+                    self.fill((33, top - 9, 163, 1), 0xd5d9da);
+                    if top >= 400 {
+                        self.text(
+                            (28, top - 47, 179, 31),
+                            "点 × 可在后台运行",
+                            14,
+                            GRAY,
+                            false,
+                            true,
+                        );
+                    }
+                    let exit = (128, top, 79, 46);
+                    if hot == 13 {
+                        self.round(exit, 10, WHITE, 0xe2e5e6);
+                    }
+                    self.text(exit, "退出", 16, GRAY, false, true);
+                    buttons.push((13, self.area(exit)));
                 }
                 self.text(
                     (34, top, 35, 46),
@@ -285,7 +301,7 @@ impl Canvas {
                     false,
                     true,
                 );
-                self.text((74, top, 130, 46), name, 16, INK, i == 0, false);
+                self.text((74, top, r.2 - 46, 46), name, 16, INK, i == 0, false);
                 buttons.push((i + 1, self.area(r)));
             }
         }
@@ -405,12 +421,10 @@ impl Canvas {
             true,
         );
         self.round((l, y, ww, 108), 17, WHITE, 0xd8dcde);
-        for (i, msg) in [
-            "往下滚动网页，停一下就能看到中文。",
-            "想停下来，点右下角的“停止翻译”。",
-        ]
-        .iter()
-        .enumerate()
+        let shortcut = format!("开始或停止　{}", crate::hotkeys::label(&config.keys[0]));
+        for (i, msg) in ["往下滚动网页，停一下就能看到中文。", &shortcut]
+            .iter()
+            .enumerate()
         {
             let yy = y + 18 + 42 * i as i32;
             self.round((l + 18, yy, 30, 30), 15, 0xedf3de, 0xedf3de);
@@ -423,7 +437,7 @@ impl Canvas {
                 true,
             );
             self.text(
-                (l + 58, yy, ww - 64, 30),
+                (l + 58, yy, ww - if i == 1 { 173 } else { 64 }, 30),
                 msg,
                 if ww < 410 { 14 } else { 17 },
                 INK,
@@ -431,6 +445,15 @@ impl Canvas {
                 false,
             );
         }
+        let keys = (l + ww - 116, y + 56, 101, 39);
+        self.round(
+            keys,
+            13,
+            if hot == 15 { 0xe4efbd } else { 0xf3f6e8 },
+            0xd4dfb7,
+        );
+        self.text(keys, "改快捷键", 16, 0x435325, true, true);
+        buttons.push((15, self.area(keys)));
         buttons
     }
     pub fn save(&self, path: &std::path::Path) -> Result<()> {

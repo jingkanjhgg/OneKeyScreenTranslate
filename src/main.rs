@@ -3,6 +3,7 @@ mod cache;
 mod capture;
 mod config;
 mod engine;
+mod hotkeys;
 mod paddle;
 mod paint;
 mod pipeline;
@@ -119,7 +120,18 @@ fn main() {
         .position(|x| x == "--preview")
         .and_then(|i| args.get(i + 1))
         .map(Path::new);
-    if unsafe { ui::run(&root, preview) }.is_err() {
+    if let Err(reason) = unsafe { ui::run(&root, preview) } {
+        if preview.is_none() {
+            use windows_sys::Win32::UI::WindowsAndMessaging::*;
+            unsafe {
+                MessageBoxW(
+                    std::ptr::null_mut(),
+                    wide(&reason).as_ptr(),
+                    wide("一键屏译").as_ptr(),
+                    MB_ICONERROR | MB_OK,
+                );
+            }
+        }
         std::process::exit(2)
     }
 }

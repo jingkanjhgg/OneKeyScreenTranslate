@@ -190,6 +190,13 @@ impl Config {
         c.gguf = get(KEY, "gguf").unwrap_or_default();
         c.glossary = read("glossary");
         c.key = protect(&read("key"), true).unwrap_or_default();
+        // One value makes shortcut changes atomic. Older installs saved separate values.
+        if let Some(keys) =
+            get(KEY, "shortcuts_v2").and_then(|s| serde_json::from_str::<[String; 5]>(&s).ok())
+        {
+            c.keys = keys;
+            return c;
+        }
         for (i, action) in ACTIONS.iter().enumerate() {
             if let Some(v) = get(KEY, action)
                 .or_else(|| get(V1, action))
@@ -199,6 +206,10 @@ impl Config {
             }
         }
         c
+    }
+    pub fn save_keys(&self) -> Result<()> {
+        let keys = serde_json::to_string(&self.keys).map_err(|_| "无法保存快捷键")?;
+        put("shortcuts_v2", &keys)
     }
     pub fn save(&self) -> Result<()> {
         let key = protect(&self.key, false)?;
@@ -215,9 +226,6 @@ impl Config {
             ),
         ] {
             put(k, v)?
-        }
-        for (i, name) in ACTIONS.iter().enumerate() {
-            put(name, &self.keys[i])?
         }
         Ok(())
     }
