@@ -10,7 +10,9 @@ Read foreign-language web pages in Simplified Chinese. This Windows app places t
 
 1. Extract the entire Windows archive to a writable folder on Windows 10 version 2004 or later. Keep all files together.
 2. Run `Download-MT2.cmd` once to download and verify the default local model from Tencent on Hugging Face. This requires about 1.13 GB. Alternatively, download [MT2](https://huggingface.co/tencent/Hy-MT2-1.8B-GGUF/resolve/a0c709d9fac510f2c807aa3af52872340dc37a4a/Hy-MT2-1.8B-Q4_K_M.gguf) manually into `models/hunyuan-engine/` and keep the original filename. Remote or self-hosted API users can skip this step.
-3. Open a page in its original language. Run `OneKeyScreenTranslate.exe` and click **开始翻译** (Start). Scroll and pause briefly. Click **停止翻译** (Stop) at the bottom right when done.
+3. Open a page in its original language. Run `OneKeyScreenTranslate.exe` and click **开始翻译** (Start). Scroll and pause briefly. Click **停止翻译** (Stop) on the control bar when done.
+
+In 2.2.3 and later, turn on **远程显示** (Remote display) to see translations on a remote desktop. The app remembers this setting. Screen recordings and screen sharing can also show the translations and the **看全文** (Full text) window. The source can briefly appear when the app checks for changes under a translation. This setting does not change the translation service.
 
 Starting with 2.2.1, click **改快捷键** or press Ctrl + K on the home screen to change a shortcut. Select the current key, press a new key and click **保存**. A single global key also triggers while you type.
 

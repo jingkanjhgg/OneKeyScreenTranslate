@@ -15,6 +15,10 @@ use windows::{
         },
     },
 };
+use windows_sys::Win32::{
+    Foundation::HWND,
+    UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE},
+};
 struct Dup {
     area: Area,
     device: ID3D11Device,
@@ -187,18 +191,56 @@ pub struct Capture {
     pub dirty: Vec<Area>,
     pub gpu_frames: u64,
     pub verified: bool,
+    last_clean: Option<Instant>,
 }
 impl Capture {
+    // Only our own translation layer is temporarily excluded, and only during
+    // a synchronous read. Desktop duplication may queue older, composed frames
+    // and therefore cannot be used here. Also refresh text hidden under a label.
+    pub fn remote_frame(
+        &mut self,
+        area: Area,
+        previous: Option<&Arc<Frame>>,
+        labels: &[Line],
+        bar: Area,
+        cover: HWND,
+    ) -> crate::Result<Arc<Frame>> {
+        self.shift = 0;
+        self.dirty.clear();
+        if labels.is_empty() {
+            self.last_clean = Some(Instant::now());
+            return Frame::grab(area, previous, bar);
+        }
+        if let Some(old) = previous.filter(|f| f.area == area) {
+            if self
+                .last_clean
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+                && old.unchanged_around(labels, bar)?
+            {
+                return Ok(old.clone());
+            }
+        }
+        if unsafe { SetWindowDisplayAffinity(cover, WDA_EXCLUDEFROMCAPTURE) } == 0 {
+            return Err("无法读取译文下的原文，请改用「只翻一块」。".into());
+        }
+        let frame = Frame::grab(area, previous, bar);
+        if unsafe { SetWindowDisplayAffinity(cover, WDA_NONE) } == 0 {
+            return Err("无法恢复远程显示，请改用「只翻一块」。".into());
+        }
+        self.last_clean = Some(Instant::now());
+        frame
+    }
     pub fn frame(
         &mut self,
         area: Area,
         full: bool,
         previous: Option<&Arc<Frame>>,
         visible: &[Line],
+        bar: Area,
     ) -> crate::Result<Arc<Frame>> {
         self.shift = 0;
         self.dirty.clear();
-        let fallback = || Frame::grab(area, previous);
+        let fallback = || Frame::grab(area, previous, bar);
         if !full || self.retry.is_some_and(|t| Instant::now() < t) {
             return fallback();
         }
@@ -208,7 +250,8 @@ impl Capture {
         }
         if let Some(d) = &mut self.dx {
             match unsafe { d.next(previous) } {
-                Ok((Some(frame), changes, shift)) => {
+                Ok((Some(mut frame), changes, shift)) => {
+                    crate::vision::mask_controls(&mut frame.data, area, bar);
                     if !d.checked || (!visible.is_empty() && !self.verified) {
                         let reference = fallback()?;
                         // Even a correctly positioned overlay must not feed its translated
@@ -271,5 +314,101 @@ impl Capture {
         self.dx = None;
         self.retry = Some(Instant::now() + Duration::from_secs(30));
         fallback()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{paint, wide};
+    use std::ptr::null_mut;
+    use windows_sys::Win32::{
+        Graphics::{Dwm::DwmFlush, Gdi::*},
+        UI::{HiDpi::*, WindowsAndMessaging::*},
+    };
+
+    // Interactive Windows test. Compare two synthetic windows on this thread.
+    // No screen contents, files or user settings are saved.
+    #[test]
+    #[ignore = "requires an unlocked desktop and briefly shows a test label"]
+    fn remote_view_shows_chinese_but_reads_the_underlying_frame() {
+        unsafe {
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let rect = (40, 40, 190, 64);
+            let make = |extra| {
+                let h = CreateWindowExW(
+                    WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | extra,
+                    wide("STATIC").as_ptr(),
+                    wide("").as_ptr(),
+                    WS_POPUP,
+                    rect.0,
+                    rect.1,
+                    rect.2,
+                    rect.3,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                );
+                assert!(!h.is_null());
+                h
+            };
+            let base = make(0);
+            let layer = make(WS_EX_LAYERED | WS_EX_TRANSPARENT);
+            SetLayeredWindowAttributes(layer, paint::CLEAR, 255, LWA_COLORKEY);
+            let show = |hw, image: &paint::Canvas| {
+                SetWindowPos(
+                    hw,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOMOVE,
+                );
+                UpdateWindow(hw);
+                let dc = GetDC(hw);
+                BitBlt(dc, 0, 0, rect.2, rect.3, image.dc, 0, 0, SRCCOPY);
+                ReleaseDC(hw, dc);
+                GdiFlush();
+                DwmFlush();
+            };
+            let dc = GetDC(base);
+            let original = paint::Canvas::new(dc, rect.2, rect.3, 1.);
+            let overlay = paint::Canvas::new(dc, rect.2, rect.3, 1.);
+            ReleaseDC(base, dc);
+            let lines = [Line {
+                rect: (16, 12, 142, 36),
+                height: 24,
+                color: 0xffffff,
+                text: "Settings".into(),
+                translated: "设置".into(),
+            }];
+            original.fill((0, 0, rect.2, rect.3), 0xffffff);
+            original.text(lines[0].rect, "Settings", 22, 0, false, false);
+            overlay.overlay(&lines);
+            let bar = Area::default();
+            show(base, &original);
+            let before = Frame::grab(rect, None, bar).unwrap();
+            show(layer, &overlay);
+            let seen = Frame::grab(rect, None, bar).unwrap();
+            let mut capture = Capture::default();
+            let clean = capture
+                .remote_frame(rect, Some(&before), &lines, bar, layer)
+                .unwrap();
+            DwmFlush();
+            let after = Frame::grab(rect, None, bar).unwrap();
+            let stable = clean.unchanged_around(&lines, bar).unwrap();
+            let mut affinity = 1;
+            let ok = GetWindowDisplayAffinity(layer, &mut affinity);
+            DestroyWindow(layer);
+            DestroyWindow(base);
+            assert!(!seen.same(&before, lines[0].rect));
+            assert!(Arc::ptr_eq(&before, &clean), "OCR must see Settings");
+            assert!(seen.data == after.data, "restore the translated image");
+            assert!(stable, "the labels alone must not trigger a second scan");
+            assert_ne!(ok, 0);
+            assert_eq!(affinity, WDA_NONE);
+        }
     }
 }

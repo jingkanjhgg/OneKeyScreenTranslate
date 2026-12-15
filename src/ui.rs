@@ -21,6 +21,7 @@ use windows_sys::Win32::{
     UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
 const CLASS: &str = "OneKeyScreenTranslateRust";
+const REMOTE_HINT: &str = "开始后，控制条在屏幕底部中央。";
 const TRAY: u32 = WM_APP + 10;
 const WAKE: u32 = WM_APP + 11;
 const STANDBY: usize = 2;
@@ -438,7 +439,7 @@ impl Form {
             scale,
             font: paint::font(((if big { 18. } else { 16. }) * scale) as i32, false),
         };
-        if page != Page::Keys {
+        if page != Page::Keys && !(page == Page::Read && c.remote_view) {
             SetWindowDisplayAffinity(hw, WDA_EXCLUDEFROMCAPTURE);
         }
         match page {
@@ -631,11 +632,18 @@ impl App {
             1,
             1,
         );
-        let bar = window("一键屏译 · 控制", WS_POPUP, ex | WS_EX_NOACTIVATE, 1, 1);
+        // Keep a taskbar entry even after the home window hides. The bar only
+        // contains app controls, never source text, model replies or credentials.
+        let bar = window(
+            "一键屏译 · 控制",
+            WS_POPUP,
+            WS_EX_APPWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            1,
+            1,
+        );
         let picker = window("拖动鼠标选出要翻译的地方", WS_POPUP, ex, 1, 1);
         SetLayeredWindowAttributes(cover, paint::CLEAR, 255, LWA_COLORKEY);
         SetWindowDisplayAffinity(cover, WDA_EXCLUDEFROMCAPTURE);
-        SetWindowDisplayAffinity(bar, WDA_EXCLUDEFROMCAPTURE);
         let pref = 2u32;
         DwmSetWindowAttribute(
             home,
@@ -648,7 +656,9 @@ impl App {
         } else {
             Config::load()
         };
-        let status = if cfg.local() {
+        let status = if cfg.remote_view && cfg.local() {
+            REMOTE_HINT
+        } else if cfg.local() {
             "不用联网，点一下就能翻译。"
         } else {
             "正在使用联网翻译。"
@@ -805,6 +815,12 @@ impl App {
         SetTimer(self.home, 1, 55, None);
         self.form = None;
         self.bounds = bounds;
+        if operation == 1 && IsWindowVisible(self.home) != 0 {
+            self.say("正在启动翻译…");
+            if !self.place_bar() {
+                return;
+            }
+        }
         ShowWindow(self.home, SW_HIDE);
         // Never read our own controls if the tray reopens the UI during capture.
         SetWindowDisplayAffinity(self.home, WDA_EXCLUDEFROMCAPTURE);
@@ -835,7 +851,7 @@ impl App {
     }
     unsafe fn delayed_start(&mut self, op: usize) {
         match op {
-            2 => match Frame::grab(self.bounds, None) {
+            2 => match Frame::grab(self.bounds, None, Area::default()) {
                 Ok(f) => {
                     self.snap = Some(f);
                     self.begin_pick()
@@ -904,6 +920,9 @@ impl App {
         });
         ShowWindow(self.picker, SW_HIDE);
         self.set_mode(Mode::Region);
+        if self.mode != Mode::Region {
+            return;
+        }
         self.last = Some(image.clone());
         self.submit(Work::Screen(image));
     }
@@ -926,10 +945,12 @@ impl App {
             self.fail("看不到选中的窗口。");
             return;
         }
-        if mode != Mode::Region
-            && (SetWindowDisplayAffinity(self.cover, WDA_EXCLUDEFROMCAPTURE) == 0
-                || SetWindowDisplayAffinity(self.bar, WDA_EXCLUDEFROMCAPTURE) == 0)
-        {
+        let affinity = if self.cfg.remote_view {
+            WDA_NONE
+        } else {
+            WDA_EXCLUDEFROMCAPTURE
+        };
+        if SetWindowDisplayAffinity(self.cover, affinity) == 0 && mode != Mode::Region {
             self.fail("当前桌面不支持持续翻译，请点“只翻一块”。");
             return;
         }
@@ -979,7 +1000,7 @@ impl App {
         }
         true
     }
-    unsafe fn place_bar(&mut self) {
+    unsafe fn place_bar(&mut self) -> bool {
         let scale = GetDpiForWindow(self.bar) as f32 / 96.;
         let width = if self.mode == Mode::Region { 556 } else { 476 };
         let (x, y, w, h) = self.bounds;
@@ -1002,12 +1023,22 @@ impl App {
                     },
                 )
             } else {
-                (
-                    (x + w).min(a.right) - bw - 16,
-                    (y + h).min(a.bottom) - bh - 16,
-                )
+                // Remote sessions often have both an IME and notifications
+                // covering the lower right corner. Keep the buttons together.
+                let right = (x + w).min(a.right);
+                let left = if self.cfg.remote_view {
+                    (x.max(a.left) + right - bw) / 2
+                } else {
+                    right - bw - 16
+                };
+                let margin = if self.cfg.remote_view { 24. } else { 64. };
+                let bottom = (y + h - 16).min(a.bottom - (margin * scale) as i32);
+                (left, bottom - bh)
             }
         });
+        if IsIconic(self.bar) != 0 {
+            ShowWindow(self.bar, SW_SHOWNOACTIVATE);
+        }
         popup(
             self.bar,
             (
@@ -1017,6 +1048,11 @@ impl App {
                 bh,
             ),
         );
+        if IsWindowVisible(self.bar) == 0 || IsIconic(self.bar) != 0 || area(self.bar).2 < 1 {
+            self.fail("控制条没有显示，请重新开始翻译。");
+            return false;
+        }
+        true
     }
     unsafe fn submit(&mut self, work: Work) {
         let work = match work {
@@ -1054,10 +1090,7 @@ impl App {
             self.fail(&reason)
         }
     }
-    unsafe fn overlay(&mut self) {
-        if matches!(self.mode, Mode::Idle | Mode::Pick) || self.form.is_some() {
-            return;
-        }
+    fn update_visible(&mut self) {
         let old = std::mem::take(&mut self.visible);
         let (Some(sample), Some(current)) = (&self.sample, &self.last) else {
             return;
@@ -1080,6 +1113,12 @@ impl App {
                 }
             }
         }
+    }
+    unsafe fn overlay(&mut self) {
+        if matches!(self.mode, Mode::Idle | Mode::Pick) || self.form.is_some() {
+            return;
+        }
+        self.update_visible();
         if (self.original || self.visible.is_empty()) && self.mode != Mode::Region {
             ShowWindow(self.cover, SW_HIDE);
         } else {
@@ -1120,15 +1159,28 @@ impl App {
                     return;
                 }
             }
-            if IsWindowVisible(self.bar) == 0 {
-                self.place_bar()
+            if (IsWindowVisible(self.bar) == 0 || IsIconic(self.bar) != 0) && !self.place_bar() {
+                return;
             }
-            let f = match self.capture.frame(
-                self.bounds,
-                self.mode == Mode::Screen,
-                self.last.as_ref(),
-                &self.visible,
-            ) {
+            let bar = area(self.bar);
+            let frame = if self.cfg.remote_view {
+                let labels = if IsWindowVisible(self.cover) != 0 {
+                    self.painted.as_slice()
+                } else {
+                    &[]
+                };
+                self.capture
+                    .remote_frame(self.bounds, self.last.as_ref(), labels, bar, self.cover)
+            } else {
+                self.capture.frame(
+                    self.bounds,
+                    self.mode == Mode::Screen,
+                    self.last.as_ref(),
+                    &self.visible,
+                    bar,
+                )
+            };
+            let f = match frame {
                 Ok(f) => f,
                 Err(e) => {
                     self.fail(&e);
@@ -1227,18 +1279,9 @@ impl App {
                 }
                 Message::Lines(v) => {
                     self.lines = v;
-                    if let Some(f) = self.form.as_ref().filter(|f| f.page == Page::Read) {
-                        self.visible = self
-                            .lines
-                            .iter()
-                            .filter(|l| {
-                                self.sample
-                                    .as_ref()
-                                    .zip(self.last.as_ref())
-                                    .is_some_and(|(a, b)| a.same(b, l.rect))
-                            })
-                            .cloned()
-                            .collect();
+                    if self.form.as_ref().is_some_and(|f| f.page == Page::Read) {
+                        self.update_visible();
+                        let Some(f) = &self.form else { continue };
                         for (id, text) in [
                             (
                                 73,
@@ -1283,7 +1326,7 @@ impl App {
                         self.overlay();
                     }
                 }
-                Message::Done(s) => {
+                Message::Done(result) => {
                     self.busy = false;
                     if matches!(self.mode, Mode::Screen | Mode::Window(_))
                         && !self.dirty
@@ -1291,18 +1334,27 @@ impl App {
                     {
                         self.overlay();
                     }
+                    self.retry = result.is_err();
+                    let s = result.unwrap_or_else(|reason| reason);
+                    // A first run with no output must leave the full error visible.
+                    // A focus switch or an incomplete translation can recover in place.
+                    if self.retry
+                        && !self.started
+                        && self.visible.is_empty()
+                        && self.form.is_none()
+                        && matches!(self.mode, Mode::Screen | Mode::Window(_))
+                        && s != "请切回网页。"
+                    {
+                        self.fail(&s);
+                        return;
+                    }
                     self.started = true;
-                    self.retry =
-                        !(s == "翻译完成" || s == "连接成功。" || s.starts_with("还没看到"));
                     if let Some(f) = &self.form {
                         if f.page != Page::Read {
                             f.set(30, &s)
                         }
                     }
                     self.say(&s);
-                    if self.retry && self.mode != Mode::Idle {
-                        self.status = "没译好，点重试".into();
-                    }
                 }
             }
         }
@@ -1343,7 +1395,9 @@ impl App {
         }
         self.form = None;
         if matches!(self.mode, Mode::Screen | Mode::Region | Mode::Window(_)) {
-            self.place_bar();
+            if !self.place_bar() {
+                return;
+            }
             if self.mode == Mode::Region {
                 self.overlay()
             } else {
@@ -1476,6 +1530,13 @@ impl App {
             4 => self.settings(Page::Manual),
             5 => self.settings(Page::Settings),
             15 => self.settings(Page::Keys),
+            17 => match self.cfg.set_remote_view(!self.cfg.remote_view) {
+                Ok(()) if self.cfg.remote_view => {
+                    self.say("已开启远程显示。远程桌面和录屏可看到译文。")
+                }
+                Ok(()) => self.say("已关闭远程显示。"),
+                Err(e) => self.say(&e),
+            },
             7 => {
                 let i = menu(
                     self.home,
@@ -1617,21 +1678,23 @@ impl App {
                 right -= len + 5;
             }
             let msg = if self.original {
-                "原文"
+                "正在看原文".into()
             } else if self.retry {
-                "未译完"
+                self.status.clone()
+            } else if self.deadline.is_some() || (!self.started && !self.busy) {
+                "正在识别屏幕…".into()
             } else if self.busy {
                 if self.lines.is_empty() {
-                    "翻译中…"
+                    self.status.clone()
                 } else {
-                    "正在补译"
+                    format!("已显示 {} 段，翻译中…", self.visible.len())
                 }
-            } else if self.lines.is_empty() {
-                "未发现外文"
             } else if self.status == "已复制中文" {
-                "已复制"
+                "已复制".into()
+            } else if self.visible.is_empty() {
+                "未发现外文，请切换页面".into()
             } else {
-                "中文"
+                format!("已显示 {} 段译文", self.visible.len())
             };
             c.text(
                 (4, 6, right - 7, 40),
@@ -1946,7 +2009,16 @@ pub unsafe fn run(root: &Path, preview: Option<&Path>) -> Result<()> {
             if !buttons.iter().any(|(id, _)| *id == 6) {
                 return Err("未找到翻译按钮".into());
             }
+            if !buttons.iter().any(|(id, _)| *id == 17) {
+                return Err("未找到远程显示开关".into());
+            }
             c.save(&folder.join(format!("home-{w}.png")))?;
+            let remote = Config {
+                remote_view: true,
+                ..Config::default()
+            };
+            c.home(&remote, false, REMOTE_HINT, 0);
+            c.save(&folder.join(format!("remote-{w}.png")))?;
         }
         let mut app = App::new(root, icon, true);
         let check_window = Canvas::new(dc, 1010, 630, 1.);
@@ -2000,7 +2072,10 @@ pub unsafe fn run(root: &Path, preview: Option<&Path>) -> Result<()> {
                     app.visible = lines;
                     stages += 1
                 }
-                Message::Done(_) => break,
+                Message::Done(result) => {
+                    result?;
+                    break;
+                }
                 _ => {}
             }
         }
@@ -2026,6 +2101,7 @@ pub unsafe fn run(root: &Path, preview: Option<&Path>) -> Result<()> {
         let bar = Canvas::new(dc, 476, 53, 1.);
         app.mode = Mode::Screen;
         app.lines = app.visible.clone();
+        app.started = true;
         app.draw(app.bar, &bar);
         bar.save(&folder.join("bar.png"))?;
         if app.hit(app.bar, POINT { x: 425, y: 20 }) != 8 {

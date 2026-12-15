@@ -30,7 +30,7 @@ pub struct Task {
 pub enum Message {
     Text(String),
     Lines(Vec<Line>),
-    Done(String),
+    Done(Result<String>),
     Status(&'static str),
 }
 pub struct Worker {
@@ -72,9 +72,7 @@ impl Worker {
                     }
                 };
                 let result = state.run(t, &gen, &emit);
-                emit(Message::Done(match result {
-                    Ok(s) | Err(s) => s,
-                }));
+                emit(Message::Done(result));
             }
         });
         Self { tx, rx, epoch }

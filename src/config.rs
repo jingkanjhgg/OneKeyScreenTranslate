@@ -37,6 +37,7 @@ pub const DEFAULT: [&str; 5] = [
 pub struct Config {
     pub mode: usize,
     pub lang: usize,
+    pub remote_view: bool,
     pub url: String,
     pub model: String,
     pub gguf: String,
@@ -49,6 +50,7 @@ impl Default for Config {
         Self {
             mode: 0,
             lang: 0,
+            remote_view: false,
             url: String::new(),
             model: String::new(),
             gguf: String::new(),
@@ -176,6 +178,7 @@ impl Config {
                 .unwrap_or_default()
         };
         let mut c = Self::default();
+        c.remote_view = get(KEY, "remote_view").as_deref() == Some("1");
         // A first launch never opts the user into network translation.
         c.mode = match get(KEY, "profile").as_deref() {
             Some("custom") => 1,
@@ -206,6 +209,11 @@ impl Config {
             }
         }
         c
+    }
+    pub fn set_remote_view(&mut self, enabled: bool) -> Result<()> {
+        put("remote_view", if enabled { "1" } else { "0" })?;
+        self.remote_view = enabled;
+        Ok(())
     }
     pub fn save_keys(&self) -> Result<()> {
         let keys = serde_json::to_string(&self.keys).map_err(|_| "无法保存快捷键")?;
@@ -245,6 +253,7 @@ mod tests {
         let c = Config::default();
         let mut changed = c.clone();
         changed.keys[0] = "F8".into();
+        changed.remote_view = true;
         assert!(c.same_translation(&changed));
         for other in [
             Config {

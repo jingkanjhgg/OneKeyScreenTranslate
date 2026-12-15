@@ -1,6 +1,6 @@
 [package]
 name = "OneKeyScreenTranslate"
-version = "2.2.2"
+version = "2.2.3"
 description = "Offline-first Windows screen translator for reading foreign languages in Simplified Chinese"
 repository = "https://github.com/jingkanjhgg/OneKeyScreenTranslate"
 edition = "2021"

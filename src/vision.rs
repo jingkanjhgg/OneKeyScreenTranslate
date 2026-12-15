@@ -21,6 +21,28 @@ pub struct Line {
     pub color: u32,
     pub height: i32,
 }
+// Clip in frame coordinates. A control may straddle two windows or monitors.
+fn patch_pixels(pixels: &mut [u8], frame: Area, patch: Area, source: Option<&[u8]>) {
+    let (_, _, w, h) = frame;
+    let (x, y, pw, ph) = patch;
+    let left = x.max(0);
+    let right = (x + pw).min(w);
+    if right <= left {
+        return;
+    }
+    for row in y.max(0)..(y + ph).min(h) {
+        let range = (row * w + left) as usize * 4..(row * w + right) as usize * 4;
+        if let Some(old) = source {
+            pixels[range.clone()].copy_from_slice(&old[range]);
+        } else {
+            pixels[range].fill(255);
+        }
+    }
+}
+pub fn mask_controls(pixels: &mut [u8], area: Area, bar: Area) {
+    let (x, y, w, h) = bar;
+    patch_pixels(pixels, area, (x - area.0, y - area.1, w, h), None);
+}
 impl Frame {
     // The DIB is valid only until DeleteObject. Compare it in place before
     // allocating another full 4K frame, including pixels outside OCR regions.
@@ -33,7 +55,25 @@ impl Frame {
             data: bytes.to_vec(),
         })
     }
-    pub fn grab(area: Area, previous: Option<&Arc<Self>>) -> Result<Arc<Self>> {
+    pub fn grab(area: Area, previous: Option<&Arc<Self>>, bar: Area) -> Result<Arc<Self>> {
+        Self::read_desktop(area, |pixels| {
+            mask_controls(pixels, area, bar);
+            Self::from_dib(area, pixels, previous)
+        })
+    }
+    // Never send a composite frame to OCR. Use it only to decide whether
+    // another clean read is necessary while the remote viewer sees the labels.
+    pub fn unchanged_around(&self, labels: &[Line], bar: Area) -> Result<bool> {
+        Self::read_desktop(self.area, |pixels| {
+            for line in labels {
+                let (rect, _) = crate::paint::label_layout(line);
+                patch_pixels(pixels, self.area, rect, Some(&self.data));
+            }
+            mask_controls(pixels, self.area, bar);
+            pixels == self.data.as_slice()
+        })
+    }
+    fn read_desktop<T>(area: Area, read: impl FnOnce(&mut [u8]) -> T) -> Result<T> {
         unsafe {
             let (x, y, w, h) = area;
             if w <= 0 || h <= 0 || w as i64 * h as i64 > 48_000_000 {
@@ -56,11 +96,10 @@ impl Frame {
             let good = !bytes.is_null() && BitBlt(dc, 0, 0, w, h, desktop, x, y, SRCCOPY) != 0;
             GdiFlush();
             let frame = good.then(|| {
-                Self::from_dib(
-                    area,
-                    std::slice::from_raw_parts(bytes as *const u8, (w * h * 4) as usize),
-                    previous,
-                )
+                read(std::slice::from_raw_parts_mut(
+                    bytes.cast::<u8>(),
+                    (w * h * 4) as usize,
+                ))
             });
             SelectObject(dc, prev);
             DeleteObject(bmp);
@@ -1149,6 +1188,21 @@ pub fn reading_order(lines: &mut [Line]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn control_mask_clips_to_window_on_another_monitor() {
+        let mut data = [7; 4 * 4 * 3];
+        let frame = (-200, 300, 4, 3);
+        mask_controls(&mut data, frame, (-202, 301, 5, 4));
+        for i in 0..12 {
+            let hidden = i / 4 >= 1 && i % 4 < 3;
+            assert_eq!(&data[i * 4..i * 4 + 4], &[if hidden { 255 } else { 7 }; 4]);
+        }
+        let before = data;
+        mask_controls(&mut data, frame, (200, 250, 500, 100));
+        assert_eq!(data, before);
+        patch_pixels(&mut data, frame, (-3, -1, 9, 6), Some(&[7; 48]));
+        assert_eq!(data, [7; 48]);
+    }
     #[test]
     fn share_only_identical_captures_at_same_position() {
         let area = (10, 35, 2, 1);
