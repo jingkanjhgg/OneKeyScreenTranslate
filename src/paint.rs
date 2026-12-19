@@ -26,9 +26,8 @@ pub fn rect((x, y, w, h): Area) -> RECT {
 pub fn inside(r: Area, x: i32, y: i32) -> bool {
     x >= r.0 && y >= r.1 && x < r.0 + r.2 && y < r.1 + r.3
 }
-// Use the exact same bounds to render a label and to ignore its pixels in a
-// change probe. Small translations may extend past the original text box.
-pub fn label_layout(line: &Line) -> (Area, i32) {
+// Small translations may extend past the original text box.
+fn label_layout(line: &Line) -> (Area, i32) {
     let (x, y, w, h) = line.rect;
     let mut size = (line.height * 9 / 10 + 2).clamp(11, 55);
     let rh = h.max(size + 2);

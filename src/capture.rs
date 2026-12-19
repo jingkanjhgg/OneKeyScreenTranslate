@@ -15,10 +15,8 @@ use windows::{
         },
     },
 };
-use windows_sys::Win32::{
-    Foundation::HWND,
-    UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE},
-};
+use windows_sys::Win32::Foundation::HWND;
+mod remote;
 struct Dup {
     area: Area,
     device: ID3D11Device,
@@ -191,44 +189,27 @@ pub struct Capture {
     pub dirty: Vec<Area>,
     pub gpu_frames: u64,
     pub verified: bool,
-    last_clean: Option<Instant>,
+    remote: Option<remote::Reader>,
 }
 impl Capture {
-    // Only our own translation layer is temporarily excluded, and only during
-    // a synchronous read. Desktop duplication may queue older, composed frames
-    // and therefore cannot be used here. Also refresh text hidden under a label.
     pub fn remote_frame(
         &mut self,
         area: Area,
         previous: Option<&Arc<Frame>>,
-        labels: &[Line],
         bar: Area,
         cover: HWND,
     ) -> crate::Result<Arc<Frame>> {
         self.shift = 0;
         self.dirty.clear();
-        if labels.is_empty() {
-            self.last_clean = Some(Instant::now());
-            return Frame::grab(area, previous, bar);
+        let error = "当前桌面无法分离译文和原文，请关闭「远程显示」或改用「只翻一块」。";
+        if self.remote.as_ref().is_none_or(|r| !r.matches(area, cover)) {
+            self.remote = None;
+            self.remote = remote::Reader::new(area, cover);
         }
-        if let Some(old) = previous.filter(|f| f.area == area) {
-            if self
-                .last_clean
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
-                && old.unchanged_around(labels, bar)?
-            {
-                return Ok(old.clone());
-            }
-        }
-        if unsafe { SetWindowDisplayAffinity(cover, WDA_EXCLUDEFROMCAPTURE) } == 0 {
-            return Err("无法读取译文下的原文，请改用「只翻一块」。".into());
-        }
-        let frame = Frame::grab(area, previous, bar);
-        if unsafe { SetWindowDisplayAffinity(cover, WDA_NONE) } == 0 {
-            return Err("无法恢复远程显示，请改用「只翻一块」。".into());
-        }
-        self.last_clean = Some(Instant::now());
-        frame
+        self.remote
+            .as_mut()
+            .and_then(|r| r.read(area, previous, bar))
+            .ok_or_else(|| error.into())
     }
     pub fn frame(
         &mut self,
@@ -390,23 +371,95 @@ mod tests {
             let bar = Area::default();
             show(base, &original);
             let before = Frame::grab(rect, None, bar).unwrap();
+            // The application starts sampling before the first label is shown.
+            let mut capture = Capture::default();
+            let initial = capture
+                .remote_frame(rect, Some(&before), bar, layer)
+                .unwrap();
+            assert!(Arc::ptr_eq(&before, &initial));
             show(layer, &overlay);
             let seen = Frame::grab(rect, None, bar).unwrap();
-            let mut capture = Capture::default();
-            let clean = capture
-                .remote_frame(rect, Some(&before), &lines, bar, layer)
-                .unwrap();
-            DwmFlush();
+            // Sample the same rectangle as a screen recorder, including the
+            // interval *inside* the OCR read, not just its final state.
+            let running = std::sync::atomic::AtomicBool::new(true);
+            use std::sync::atomic::Ordering::Relaxed;
+            let clean = std::thread::scope(|scope| {
+                let observer = scope.spawn(|| {
+                    SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+                    let (mut total, mut flashes) = (0, 0);
+                    let start = Instant::now();
+                    while running.load(Relaxed) && start.elapsed() < Duration::from_secs(5) {
+                        let screen = Frame::grab(rect, None, bar).unwrap();
+                        total += 1;
+                        if !seen.same(&screen, lines[0].rect) {
+                            flashes += 1;
+                        }
+                        std::thread::sleep(Duration::from_millis(4));
+                    }
+                    (total, flashes)
+                });
+                let mut current = before.clone();
+                let result = (|| -> crate::Result<_> {
+                    for _ in 0..16 {
+                        current = capture.remote_frame(rect, Some(&current), bar, layer)?;
+                        DwmFlush();
+                    }
+                    Ok(current)
+                })();
+                running.store(false, Relaxed);
+                let (samples, flashes) = observer.join().unwrap();
+                println!("recorder samples={samples}, flashes={flashes}");
+                assert!(samples > 0);
+                assert_eq!(flashes, 0, "the recorder saw the source during OCR");
+                result.unwrap()
+            });
             let after = Frame::grab(rect, None, bar).unwrap();
-            let stable = clean.unchanged_around(&lines, bar).unwrap();
+            // Change only pixels beneath an opaque label without raising the base.
+            let dc = GetDC(base);
+            let patch = (48, 22, 25, 14);
+            let brush = CreateSolidBrush(0x102040);
+            FillRect(dc, &paint::rect(patch), brush);
+            DeleteObject(brush);
+            ReleaseDC(base, dc);
+            GdiFlush();
+            DwmFlush();
+            let changed = capture
+                .remote_frame(rect, Some(&clean), bar, layer)
+                .unwrap();
+            let external = Frame::grab(rect, None, bar).unwrap();
+            let pos = ((patch.1 * rect.2 + patch.0) * 4) as usize;
+            assert_eq!(&changed.data[pos..pos + 3], &[0x10, 0x20, 0x40]);
+            assert!(external.data == seen.data, "the label must remain visible");
+            ShowWindow(layer, SW_HIDE);
+            DwmFlush();
+            show(layer, &overlay);
+            let shown = capture
+                .remote_frame(rect, Some(&changed), bar, layer)
+                .unwrap();
+            assert!(
+                Arc::ptr_eq(&changed, &shown),
+                "showing the overlay must not feed it back into OCR"
+            );
+            // Recreate the reader after a resize and after stop/start. Keep
+            // the same screen-space patch when the capture origin changes.
+            for size in [181, 181, 190] {
+                let smaller = (rect.0 + 1, rect.1, size - 1, rect.3 - 1);
+                let moved = capture.remote_frame(smaller, None, bar, layer).unwrap();
+                let i = ((patch.1 * smaller.2 + patch.0 - 1) * 4) as usize;
+                assert_eq!(&moved.data[i..i + 3], &[0x10, 0x20, 0x40]);
+            }
+            drop(capture);
+            let restarted = Capture::default()
+                .remote_frame(rect, Some(&changed), bar, layer)
+                .unwrap();
+            assert!(Arc::ptr_eq(&changed, &restarted));
             let mut affinity = 1;
             let ok = GetWindowDisplayAffinity(layer, &mut affinity);
             DestroyWindow(layer);
             DestroyWindow(base);
             assert!(!seen.same(&before, lines[0].rect));
             assert!(Arc::ptr_eq(&before, &clean), "OCR must see Settings");
-            assert!(seen.data == after.data, "restore the translated image");
-            assert!(stable, "the labels alone must not trigger a second scan");
+            assert!(seen.data == after.data, "keep the translated image");
             assert_ne!(ok, 0);
             assert_eq!(affinity, WDA_NONE);
         }

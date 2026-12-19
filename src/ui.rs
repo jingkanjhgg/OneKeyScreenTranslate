@@ -1164,13 +1164,8 @@ impl App {
             }
             let bar = area(self.bar);
             let frame = if self.cfg.remote_view {
-                let labels = if IsWindowVisible(self.cover) != 0 {
-                    self.painted.as_slice()
-                } else {
-                    &[]
-                };
                 self.capture
-                    .remote_frame(self.bounds, self.last.as_ref(), labels, bar, self.cover)
+                    .remote_frame(self.bounds, self.last.as_ref(), bar, self.cover)
             } else {
                 self.capture.frame(
                     self.bounds,
