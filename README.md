@@ -2,7 +2,7 @@
 
 把电脑屏幕上的外文翻成简体中文，显示在原文所在的位置。适合看新闻、逛国外商店、读外文教程。滚动网页后停一下，程序会继续翻译新内容。
 
-**[下载 Windows 版](https://github.com/jingkanjhgg/OneKeyScreenTranslate/releases/download/v2.2.2/OneKeyScreenTranslate-2.2.2-windows-x64.zip)**　·　[所有版本和校验值](https://github.com/jingkanjhgg/OneKeyScreenTranslate/releases)　·　[English](README.en.md)　·　[模型与接口](docs/models.md)　·　[参与开发](CONTRIBUTING.md)
+**[下载 Windows 版](https://github.com/jingkanjhgg/OneKeyScreenTranslate/releases/download/v2.2.4/OneKeyScreenTranslate-2.2.4-windows-x64.zip)**　·　[所有版本和校验值](https://github.com/jingkanjhgg/OneKeyScreenTranslate/releases)　·　[English](README.en.md)　·　[模型与接口](docs/models.md)　·　[参与开发](CONTRIBUTING.md)
 
 ![一键屏译主界面，左侧选择翻译范围，中间是开始翻译按钮](docs/home.png)
 
@@ -33,7 +33,7 @@
 | 开始或停止 | 点主页按钮或控制条的停止按钮 | Ctrl + Alt + T |
 | 翻一小块 | 点“只翻一块”，用鼠标框选 | Ctrl + Alt + R |
 | 只翻浏览器 | 点“只翻一个窗口”，切到浏览器 | Ctrl + Alt + W |
-| 核对英文 | 点“看原文” | Ctrl + Alt + H |
+| 核对原文 | 点“看原文” | Ctrl + Alt + H |
 | 打开长文 | 点“看全文” | Ctrl + Alt + L |
 
 源语言可自动识别，也可以选英语、日语、韩语、德语、法语或西班牙语。输出为简体中文。浏览器已经翻译过时，请先在浏览器中显示原文。
@@ -53,7 +53,7 @@
 - 优先读取浏览器提供的可见文字和位置。读不到时，用本机 OCR 从画面识字。程序尝试跳过输入框，但图像识别无法保证排除所有敏感内容。
 - 默认在本机处理。自定义接口会收到待译文字及匹配的术语，服务商可能收费。程序不会把屏幕截图作为接口请求发送。旧用户会沿用已保存的设置。
 - **登录、付款或查看隐私信息前，请先停止翻译。** 购物金额、退货条件、日期和重要参数请核对原文。
-- 快速滚动时可能短暂出现英文。图片、小字、悬浮菜单、动态视频和受保护窗口可能漏译或错位。代码、文件名和单独的价格可能有意保留。
+- 快速滚动时可能短暂出现原文。图片、小字、悬浮菜单、动态视频和受保护窗口可能漏译或错位。代码、文件名和单独的价格可能有意保留。
 - Windows 包没有数字签名。请从本项目的发布页下载，并核对 SHA-256。
 
 ## 项目与许可
