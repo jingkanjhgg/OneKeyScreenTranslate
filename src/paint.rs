@@ -3,7 +3,7 @@ use crate::{
     vision::{Area, Frame, Line},
     wide, Result,
 };
-use std::mem::zeroed;
+use std::{cell::RefCell, collections::HashMap, mem::zeroed};
 use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*};
 const INK: u32 = 0x23282c;
 const GRAY: u32 = 0x54616a;
@@ -26,30 +26,104 @@ pub fn rect((x, y, w, h): Area) -> RECT {
 pub fn inside(r: Area, x: i32, y: i32) -> bool {
     x >= r.0 && y >= r.1 && x < r.0 + r.2 && y < r.1 + r.3
 }
-// Small translations may extend past the original text box.
-fn label_layout(line: &Line) -> (Area, i32) {
+// The source height sets the preferred font. GDI checks the actual translation below.
+fn label_layout(line: &Line, min_font: i32, max_font: i32) -> (Area, i32) {
     let (x, y, w, h) = line.rect;
-    let mut size = (line.height * 9 / 10 + 2).clamp(11, 55);
-    let rh = h.max(size + 2);
-    let mut rw = w + 4;
-    let n = line
-        .translated
-        .chars()
-        .map(|c| if c.is_ascii() { 0.58 } else { 1.0 })
-        .sum::<f32>();
-    if h < line.height * 2 {
-        while size > 11 && n * size as f32 > rw as f32 {
-            size -= 1;
-        }
-        if n * size as f32 > rw as f32 {
-            rw += 8;
-        }
-    } else {
-        while size > 11 && (n * size as f32 * size as f32 * 1.3) > (rw * rh) as f32 {
-            size -= 1;
+    let lo = min_font.max(10);
+    let hi = max_font.max(lo);
+    if line.cell.is_some() {
+        return ((x - 1, y - 1, w + 2, h + 2), line.height.clamp(lo, hi));
+    }
+    let size = (line.height * 9 / 10 + 1).clamp(lo, hi);
+    let pad = 1 + ((size + 3 - h).max(0) / 2).min(h / 2);
+    ((x - 2, y - pad, w + 4, h + 2 * pad), size)
+}
+
+// Only share the gap between disjoint source boxes. Never borrow part of
+// the next column or row, even if translated results arrive out of order.
+fn limit_padding(bounds: Area, (x, y, w, h): Area, lines: &[Line]) -> Area {
+    let mut r = rect(bounds);
+    for other in lines {
+        let (a, b, c, d) = other.rect;
+        if a + c <= x || a >= x + w {
+            if b < bounds.1 + bounds.3 && b + d > bounds.1 {
+                if a >= x + w {
+                    r.right = r.right.min((a + x + w) / 2);
+                } else {
+                    r.left = r.left.max((a + c + x) / 2);
+                }
+            }
+        } else if b >= y + h {
+            r.bottom = r.bottom.min((b + y + h) / 2);
+        } else if b + d <= y {
+            r.top = r.top.max((b + d + y) / 2);
         }
     }
-    ((x - 2, y - (rh - h) / 2 - 1, rw + 3, rh + 2), size)
+    (r.left, r.top, r.right - r.left, r.bottom - r.top)
+}
+
+fn luminance(c: u32) -> f32 {
+    static LINEAR: std::sync::LazyLock<[f32; 256]> = std::sync::LazyLock::new(|| {
+        std::array::from_fn(|i| {
+            let v = i as f32 / 255.;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        })
+    });
+    let channel = |shift: u32| LINEAR[((c >> shift) & 255) as usize];
+    0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+}
+
+fn label_ink(bg: u32, sampled: Option<u32>) -> u32 {
+    let b = luminance(bg);
+    let dark = b > 0.18;
+    let mut fg = sampled.unwrap_or(if dark { 0x181c1d } else { 0xfafafa });
+    if fg == CLEAR {
+        fg = 0xfe00fe;
+    }
+    // Retain distinct terminal status colors. If necessary, tint them toward
+    // the higher-contrast endpoint, keeping the transparent color key unused.
+    for _ in 0..4 {
+        let f = luminance(fg);
+        if f.max(b) + 0.05 >= 4.5 * (f.min(b) + 0.05) {
+            return fg;
+        }
+        fg = ((fg & 0xfefefe) >> 1) + if dark { 0 } else { 0x808080 };
+    }
+    if dark {
+        0
+    } else {
+        WHITE
+    }
+}
+thread_local! {
+    static FONT_CACHE: RefCell<HashMap<(i32, bool), isize>> = RefCell::new(HashMap::new());
+}
+// Borrow a cached GDI font handle for the duration of a single draw call.
+// Callers always restore the DC's prior font before returning, so eviction
+// never deletes an active font.
+unsafe fn with_cached_font<R>(height: i32, bold: bool, f: impl FnOnce(HFONT) -> R) -> R {
+    let key = (height.max(1), bold);
+    let handle = FONT_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if let Some(&h) = map.get(&key) {
+            return h as HFONT;
+        }
+        if map.len() >= 128 {
+            for (_, old) in map.drain() {
+                DeleteObject(old as HGDIOBJ);
+            }
+        }
+        let created = font(key.0, key.1);
+        if !created.is_null() {
+            map.insert(key, created as isize);
+        }
+        created
+    });
+    f(handle)
 }
 pub unsafe fn font(height: i32, bold: bool) -> HFONT {
     CreateFontW(
@@ -76,6 +150,8 @@ pub struct Canvas {
     pub w: i32,
     pub h: i32,
     pub scale: f32,
+    min_font: i32,
+    max_font: i32,
 }
 impl Drop for Canvas {
     fn drop(&mut self) {
@@ -99,7 +175,29 @@ impl Canvas {
             w,
             h,
             scale,
+            min_font: 11,
+            max_font: 55,
         }
+    }
+    pub unsafe fn reuse(
+        slot: &mut Option<Self>,
+        base: HDC,
+        w: i32,
+        h: i32,
+        scale: f32,
+    ) -> &mut Self {
+        let needs_new = slot
+            .as_ref()
+            .is_none_or(|c| c.w != w || c.h != h || (c.scale - scale).abs() > f32::EPSILON);
+        if needs_new {
+            *slot = Some(Self::new(base, w, h, scale));
+        }
+        slot.as_mut().unwrap()
+    }
+    pub fn set_dpi(&mut self, dpi: f32) {
+        let dpi = dpi.clamp(1.0, 3.0);
+        self.min_font = (11.0 * dpi).round().clamp(11.0, 24.0) as i32;
+        self.max_font = (55.0 * dpi).round().clamp(55.0, 120.0) as i32;
     }
     pub fn n(&self, i: i32) -> i32 {
         (i as f32 * self.scale).round() as i32
@@ -141,18 +239,18 @@ impl Canvas {
     }
     fn write(&self, r: Area, s: &str, size: i32, c: u32, bold: bool, flags: u32) {
         unsafe {
-            let f = font(self.n(size), bold);
-            let old = SelectObject(self.dc, f);
-            SetTextColor(self.dc, rgb(c));
-            DrawTextW(
-                self.dc,
-                wide(s).as_ptr(),
-                -1,
-                &mut rect(self.area(r)),
-                flags | DT_NOPREFIX,
-            );
-            SelectObject(self.dc, old);
-            DeleteObject(f);
+            with_cached_font(self.n(size), bold, |f| {
+                let old = SelectObject(self.dc, f);
+                SetTextColor(self.dc, rgb(c));
+                DrawTextW(
+                    self.dc,
+                    wide(s).as_ptr(),
+                    -1,
+                    &mut rect(self.area(r)),
+                    flags | DT_NOPREFIX,
+                );
+                SelectObject(self.dc, old);
+            });
         }
     }
     fn line(&self, points: &[(i32, i32)], width: i32, c: u32) {
@@ -204,34 +302,71 @@ impl Canvas {
         for line in lines {
             let c = rgb(line.color);
             let bg = if c == CLEAR { 0xfe00fe } else { c };
-            let fg = if ((c >> 16) * 3 + ((c >> 8) & 255) * 6 + (c & 255)) > 1390 {
-                0x181c1d
-            } else {
-                0xfafafa
-            };
-            let (box_rect, size) = label_layout(line);
-            let (x, y, w, h) = box_rect;
-            self.fill(box_rect, bg);
-            if line.rect.3 >= line.height * 2 {
-                self.write(
-                    (x + 1, y + 1, w - 4, h - 1),
-                    &line.translated,
-                    size,
-                    fg,
-                    false,
-                    DT_WORDBREAK | DT_END_ELLIPSIS,
-                )
-            } else {
-                self.text(
-                    (x + 1, y + 1, w - 4, h - 2),
-                    &line.translated,
-                    size,
-                    fg,
-                    false,
-                    false,
-                )
+            let fg = label_ink(bg, line.cell.map(|cell| rgb(cell.ink)));
+            let (bounds, size) = label_layout(line, self.min_font, self.max_font);
+            let bounds = limit_padding(bounds, line.rect, lines);
+            let mut r = rect(self.area(bounds));
+            if line.cell.is_none() {
+                r.left = r.left.max(self.n(line.rect.0 - 1));
+            }
+            r.left = r.left.max(0);
+            r.top = r.top.max(0);
+            r.right = r.right.min(self.w);
+            r.bottom = r.bottom.min(self.h);
+            if r.right <= r.left || r.bottom <= r.top {
+                continue;
+            }
+            self.fill(bounds, bg);
+            let bold = line.cell.is_some();
+            let wrap = !bold && line.rect.3 >= line.height * 2;
+            let flags = DT_NOPREFIX | if wrap { DT_WORDBREAK } else { DT_SINGLELINE };
+            let text = wide(&line.translated);
+            let px = self.label_size(&text, &r, self.n(size), bold, flags);
+            unsafe {
+                with_cached_font(px, bold, |face| {
+                    let old = SelectObject(self.dc, face);
+                    SetTextColor(self.dc, rgb(fg));
+                    DrawTextW(
+                        self.dc,
+                        text.as_ptr(),
+                        -1,
+                        &mut r,
+                        flags | DT_END_ELLIPSIS | if wrap { 0 } else { DT_VCENTER },
+                    );
+                    SelectObject(self.dc, old);
+                });
             }
         }
+    }
+
+    // Measure the complete text before applying centering and ellipsis. This
+    // also accounts for word breaks, font fallback and the font's line spacing.
+    fn label_size(&self, text: &[u16], r: &RECT, preferred: i32, bold: bool, flags: u32) -> i32 {
+        let fits = |px| unsafe {
+            with_cached_font(px, bold, |face| {
+                let old = SelectObject(self.dc, face);
+                let mut m = *r;
+                let height = DrawTextW(self.dc, text.as_ptr(), -1, &mut m, flags | DT_CALCRECT);
+                SelectObject(self.dc, old);
+                height > 0 && height <= r.bottom - r.top && m.right - m.left <= r.right - r.left
+            })
+        };
+        if fits(preferred) {
+            return preferred;
+        }
+        // Only relax the DPI preference when the translation would be cut off.
+        // Keep a larger floor for prose than for tightly bounded terminal cells.
+        let mut lo = if bold { 10 } else { 11 };
+        let mut hi = preferred - 1;
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2;
+            if fits(mid) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        lo
     }
     pub fn home(
         &self,
@@ -260,7 +395,22 @@ impl Canvas {
             for y in [60, 65] {
                 self.line(&[(40, y), (51, y + 6), (62, y)], 2, WHITE)
             }
-            self.text((82, 38, 132, 42), "一键屏译", 21, 0x203954, true, false);
+            self.text(
+                (82, 38, 132, 42),
+                crate::APP_NAME,
+                21,
+                0x203954,
+                true,
+                false,
+            );
+            self.text(
+                (173, 41, 43, 40),
+                concat!("V", env!("CARGO_PKG_VERSION")),
+                11,
+                GRAY,
+                false,
+                false,
+            );
             self.text((36, 105, 140, 24), "翻译", 14, GRAY, false, false);
             for (i, (name, icon)) in [
                 ("翻译网页", "▤"),
@@ -535,5 +685,149 @@ impl Canvas {
                 .map_err(|e| e.to_string())?;
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn labels_keep_readable_status_colors_and_avoid_the_transparent_key() {
+        assert_eq!(label_ink(0x181c1d, Some(0x6fdf80)), 0x6fdf80);
+        for bg in [0x00dd00, 0x00bece, 0x808080, 0xfe00fe, WHITE, 0] {
+            for ink in [None, Some(CLEAR), Some(0x555555), Some(bg)] {
+                let fg = label_ink(bg, ink);
+                assert_ne!(fg, CLEAR);
+                let (a, b) = (luminance(fg), luminance(bg));
+                assert!((a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5);
+            }
+        }
+    }
+
+    #[test]
+    fn padding_does_not_erase_adjacent_rows_or_columns() {
+        let line = |rect| Line {
+            rect,
+            text: "Save".into(),
+            translated: "保存设置".into(),
+            cell: None,
+            color: 0xffffff,
+            height: 14,
+        };
+        let grid = [
+            line((60, 10, 50, 14)),
+            line((10, 24, 50, 14)),
+            line((10, 10, 50, 14)),
+        ];
+        for dpi in [11, 17, 22] {
+            let bounds = |l: &Line| {
+                let (r, _) = label_layout(l, dpi, 110);
+                rect(limit_padding(r, l.rect, &grid))
+            };
+            let corner = bounds(&grid[2]);
+            assert_eq!(corner.right, bounds(&grid[0]).left);
+            assert_eq!(corner.bottom, bounds(&grid[1]).top);
+        }
+    }
+
+    #[test]
+    fn gdi_fits_mixed_text_wrapped_paragraphs_and_dense_cells() {
+        unsafe {
+            let dc = GetDC(std::ptr::null_mut());
+            assert!(!dc.is_null());
+            let mut canvas = Canvas::new(dc, 200, 90, 1.);
+            ReleaseDC(std::ptr::null_mut(), dc);
+            for (text, w, h, preferred, bold, format, dpi) in [
+                ("WWW 服务", 76, 21, 18, false, DT_SINGLELINE, 1.0),
+                (
+                    "请及时完成注册，以后可以修改设置。",
+                    123,
+                    38,
+                    17,
+                    false,
+                    DT_WORDBREAK,
+                    1.0,
+                ),
+                ("保存设置", 52, 16, 17, true, DT_SINGLELINE, 1.5),
+                ("WWW 服务", 73, 19, 22, false, DT_SINGLELINE, 2.0),
+                (
+                    "请及时完成注册，以后可以修改设置。",
+                    120,
+                    36,
+                    22,
+                    false,
+                    DT_WORDBREAK,
+                    2.0,
+                ),
+                ("全屏", 150, 50, 22, false, DT_SINGLELINE, 2.0),
+            ] {
+                canvas.set_dpi(dpi);
+                let s = wide(text);
+                let flags = format | DT_NOPREFIX;
+                let mut r = rect((10, 10, w, h));
+                let size = canvas.label_size(&s, &r, preferred, bold, flags);
+                assert!((10..=preferred).contains(&size));
+                if w == 150 {
+                    assert_eq!(size, preferred);
+                }
+                with_cached_font(size, bold, |font| {
+                    let old = SelectObject(canvas.dc, font);
+                    DrawTextW(canvas.dc, s.as_ptr(), -1, &mut r, flags | DT_CALCRECT);
+                    SelectObject(canvas.dc, old);
+                });
+                assert!(
+                    r.right - r.left <= w && r.bottom - r.top <= h,
+                    "{text}, {size}px"
+                );
+            }
+            let cell = Line {
+                rect: (10, 10, 50, 14),
+                text: "Save".into(),
+                translated: "保存设置".into(),
+                cell: Some(crate::vision::Cell {
+                    ink: CLEAR,
+                    log: None,
+                }),
+                color: 0,
+                height: 14,
+            };
+            canvas.overlay(&[cell]);
+            assert_eq!(GetPixel(canvas.dc, 8, 16), CLEAR);
+            assert_eq!(GetPixel(canvas.dc, 61, 16), CLEAR);
+            let mut ink = false;
+            for y in 9..25 {
+                for x in 9..61 {
+                    let px = GetPixel(canvas.dc, x, y);
+                    assert_ne!(px, CLEAR);
+                    ink |= px != 0;
+                }
+            }
+            assert!(ink);
+        }
+    }
+
+    #[test]
+    fn label_layout_scales_minimum_and_maximum_font_for_dpi() {
+        let small = Line {
+            rect: (10, 10, 60, 14),
+            text: "Very long phrase".into(),
+            translated: "这是一段非常长需要缩小的中文译文".into(),
+            cell: None,
+            color: 0xffffff,
+            height: 12,
+        };
+        assert_eq!(label_layout(&small, 11, 55).1, 11);
+        assert_eq!(label_layout(&small, 17, 83).1, 17);
+        let huge = Line {
+            rect: (10, 10, 1600, 120),
+            text: "Title".into(),
+            translated: "标题".into(),
+            cell: None,
+            color: 0xffffff,
+            height: 96,
+        };
+        assert_eq!(label_layout(&huge, 11, 55).1, 55);
+        assert_eq!(label_layout(&huge, 17, 83).1, 83);
     }
 }

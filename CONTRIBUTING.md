@@ -12,17 +12,17 @@ cargo test --release --locked
 cargo build --release --locked
 ~~~
 
-The executable needs the native libraries and data listed in [third-party components](docs/third-party.md) beside it. The simplest way to get them is to extract the [matching Windows release](https://github.com/jingkanjhgg/OneKeyScreenTranslate/releases/tag/v2.2.4). The build script uses the extracted directory for resources only. It compiles your executable and copies the runtime files into a new directory. It refuses to overwrite an existing output directory. Use a fresh release directory without model files to avoid copying large weights.
+The executable needs the native libraries and data listed in [third-party components](docs/third-party.md) beside it. The simplest way to get them is to extract the [matching Windows release](https://github.com/jingkanjhgg/OneKeyScreenTranslate/releases/tag/v2.2.5). The build script uses the extracted directory for resources only. It compiles your executable and copies the runtime files into a new directory. It refuses to overwrite an existing output directory. Use a fresh release directory without model files to avoid copying large weights.
 
 ~~~powershell
-.\scripts\Build.ps1 -Runtime 'D:\apps\OneKeyScreenTranslate' -Output 'D:\apps\screen-dev'
+.\scripts\Build.ps1 -Runtime 'D:\apps\QiyuanTranslate' -Output 'D:\apps\screen-dev'
 ~~~
 
 For the offline smoke test, install the default MT2 model in the new output directory. Use a new log filename each time.
 
 ~~~powershell
 .\scripts\Get-Model.ps1 -Version 2 -Root 'D:\apps\screen-dev'
-$p = Start-Process 'D:\apps\screen-dev\OneKeyScreenTranslate.exe' -ArgumentList '--self-test','D:\apps\screen-dev\check.txt' -Wait -PassThru
+$p = Start-Process 'D:\apps\screen-dev\启元翻译.exe' -ArgumentList '--self-test','D:\apps\screen-dev\check.txt' -Wait -PassThru
 $p.ExitCode
 ~~~
 

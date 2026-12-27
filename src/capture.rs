@@ -198,13 +198,18 @@ impl Capture {
         previous: Option<&Arc<Frame>>,
         bar: Area,
         cover: HWND,
+        bar_hwnd: HWND,
     ) -> crate::Result<Arc<Frame>> {
         self.shift = 0;
         self.dirty.clear();
         let error = "当前桌面无法分离译文和原文，请关闭「远程显示」或改用「只翻一块」。";
-        if self.remote.as_ref().is_none_or(|r| !r.matches(area, cover)) {
+        if self
+            .remote
+            .as_ref()
+            .is_none_or(|r| !r.matches(area, cover, bar_hwnd))
+        {
             self.remote = None;
-            self.remote = remote::Reader::new(area, cover);
+            self.remote = remote::Reader::new(area, cover, bar_hwnd);
         }
         self.remote
             .as_mut()
@@ -337,6 +342,14 @@ mod tests {
             let base = make(0);
             let layer = make(WS_EX_LAYERED | WS_EX_TRANSPARENT);
             SetLayeredWindowAttributes(layer, paint::CLEAR, 255, LWA_COLORKEY);
+            // Both GDI and the filtered reader sample the compositor. Give
+            // both paths a completed refresh after each synthetic draw.
+            // No retries of the assertions or of the first captured frame.
+            let present = || {
+                assert_ne!(GdiFlush(), 0);
+                assert_eq!(DwmFlush(), 0);
+                assert_eq!(DwmFlush(), 0);
+            };
             let show = |hw, image: &paint::Canvas| {
                 SetWindowPos(
                     hw,
@@ -349,10 +362,9 @@ mod tests {
                 );
                 UpdateWindow(hw);
                 let dc = GetDC(hw);
-                BitBlt(dc, 0, 0, rect.2, rect.3, image.dc, 0, 0, SRCCOPY);
+                assert_ne!(BitBlt(dc, 0, 0, rect.2, rect.3, image.dc, 0, 0, SRCCOPY), 0);
                 ReleaseDC(hw, dc);
-                GdiFlush();
-                DwmFlush();
+                present();
             };
             let dc = GetDC(base);
             let original = paint::Canvas::new(dc, rect.2, rect.3, 1.);
@@ -363,6 +375,7 @@ mod tests {
                 height: 24,
                 color: 0xffffff,
                 text: "Settings".into(),
+                cell: None,
                 translated: "设置".into(),
             }];
             original.fill((0, 0, rect.2, rect.3), 0xffffff);
@@ -374,7 +387,7 @@ mod tests {
             // The application starts sampling before the first label is shown.
             let mut capture = Capture::default();
             let initial = capture
-                .remote_frame(rect, Some(&before), bar, layer)
+                .remote_frame(rect, Some(&before), bar, layer, null_mut())
                 .unwrap();
             assert!(Arc::ptr_eq(&before, &initial));
             show(layer, &overlay);
@@ -401,7 +414,8 @@ mod tests {
                 let mut current = before.clone();
                 let result = (|| -> crate::Result<_> {
                     for _ in 0..16 {
-                        current = capture.remote_frame(rect, Some(&current), bar, layer)?;
+                        current =
+                            capture.remote_frame(rect, Some(&current), bar, layer, null_mut())?;
                         DwmFlush();
                     }
                     Ok(current)
@@ -418,13 +432,12 @@ mod tests {
             let dc = GetDC(base);
             let patch = (48, 22, 25, 14);
             let brush = CreateSolidBrush(0x102040);
-            FillRect(dc, &paint::rect(patch), brush);
+            assert_ne!(FillRect(dc, &paint::rect(patch), brush), 0);
             DeleteObject(brush);
             ReleaseDC(base, dc);
-            GdiFlush();
-            DwmFlush();
+            present();
             let changed = capture
-                .remote_frame(rect, Some(&clean), bar, layer)
+                .remote_frame(rect, Some(&clean), bar, layer, null_mut())
                 .unwrap();
             let external = Frame::grab(rect, None, bar).unwrap();
             let pos = ((patch.1 * rect.2 + patch.0) * 4) as usize;
@@ -434,7 +447,7 @@ mod tests {
             DwmFlush();
             show(layer, &overlay);
             let shown = capture
-                .remote_frame(rect, Some(&changed), bar, layer)
+                .remote_frame(rect, Some(&changed), bar, layer, null_mut())
                 .unwrap();
             assert!(
                 Arc::ptr_eq(&changed, &shown),
@@ -444,13 +457,15 @@ mod tests {
             // the same screen-space patch when the capture origin changes.
             for size in [181, 181, 190] {
                 let smaller = (rect.0 + 1, rect.1, size - 1, rect.3 - 1);
-                let moved = capture.remote_frame(smaller, None, bar, layer).unwrap();
+                let moved = capture
+                    .remote_frame(smaller, None, bar, layer, null_mut())
+                    .unwrap();
                 let i = ((patch.1 * smaller.2 + patch.0 - 1) * 4) as usize;
                 assert_eq!(&moved.data[i..i + 3], &[0x10, 0x20, 0x40]);
             }
             drop(capture);
             let restarted = Capture::default()
-                .remote_frame(rect, Some(&changed), bar, layer)
+                .remote_frame(rect, Some(&changed), bar, layer, null_mut())
                 .unwrap();
             assert!(Arc::ptr_eq(&changed, &restarted));
             let mut affinity = 1;

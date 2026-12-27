@@ -1,4 +1,4 @@
-# The runtime is the extracted Windows release. It is not modified.
+﻿# The runtime is the extracted Windows release. It is not modified.
 [CmdletBinding()]
 param([string]$Runtime, [string]$Output)
 $ErrorActionPreference = 'Stop'
@@ -25,7 +25,7 @@ New-Item -ItemType Directory -Path $Output | Out-Null
 foreach ($item in @('icon.ico','sample.png','tesseract50.dll','leptonica-1.82.0.dll','tessdata','paddle','licenses','models')) {
     Copy-Item -LiteralPath (Join-Path $Runtime $item) -Destination $Output -Recurse
 }
-Copy-Item -LiteralPath $exe -Destination (Join-Path $Output 'OneKeyScreenTranslate.exe')
+Copy-Item -LiteralPath $exe -Destination (Join-Path $Output '启元翻译.exe')
 New-Item -ItemType Directory -Path (Join-Path $Output 'scripts') | Out-Null
 Copy-Item -LiteralPath (Join-Path $project 'scripts\Get-Model.ps1') -Destination (Join-Path $Output 'scripts')
 Copy-Item -Path (Join-Path $project 'scripts\Download-*.cmd') -Destination $Output

@@ -1,4 +1,5 @@
 use crate::{config::Config, engine::Server, Result};
+mod english;
 use regex::Regex;
 use serde_json::{json, Value};
 use std::{
@@ -9,30 +10,100 @@ use std::{
 pub fn chinese(text: &str) -> bool {
     text.chars().any(|c| matches!(c, '\u{3400}'..='\u{9fff}'))
 }
+fn kana(c: char) -> bool {
+    matches!(c, 'ぁ'..='ヺ' | 'ｦ'..='ﾝ')
+}
+fn latin(c: char) -> bool {
+    matches!(c, 'a'..='z' | 'A'..='Z' | 'À'..='Ö' | 'Ø'..='ö' | 'ø'..='ɏ'
+        | 'Ａ'..='Ｚ' | 'ａ'..='ｚ')
+}
+pub(crate) fn has_latin_pair(text: &str) -> bool {
+    text.chars().filter(|&c| latin(c)).nth(1).is_some()
+}
+// Han-only labels are ambiguous. Only recognize complete, distinctive UI
+// labels here, never an arbitrary Chinese sentence containing those words.
+fn japanese_label(text: &str) -> Option<&'static str> {
+    if text.len() > 32 || text.is_ascii() {
+        return None;
+    }
+    Some(match text.split_whitespace().collect::<String>().as_str() {
+        "検索" => "搜索",
+        "設定" => "设置",
+        "変更" => "更改",
+        "確認" => "确认",
+        "選択" => "选择",
+        "読込" => "加载",
+        "ログイン" | "ﾛｸﾞｲﾝ" => "登录",
+        "キャンセル" | "ｷｬﾝｾﾙ" => "取消",
+        _ => return None,
+    })
+}
+fn mixed_control(text: &str) -> Option<(&str, &str)> {
+    let (label, value) = text.split_once([':', '：'])?;
+    let tail = value.trim();
+    if !chinese(label)
+        || label.chars().count() > 16
+        || !tail.is_ascii()
+        || tail.len() > 45
+        || !has_latin_pair(tail)
+    {
+        return None;
+    }
+    // Protect arbitrary prose, code and identifiers. Only an exact, known
+    // control can be translated as the suffix of an existing Chinese label.
+    ui_label(&key(tail))?;
+    Some((&text[..text.len() - value.trim_start().len()], tail))
+}
 pub fn foreign(text: &str, lang: usize) -> bool {
-    let kana = text.chars().any(|c| matches!(c, 'ぁ'..='ヺ'));
-    let ko = text.chars().any(|c| matches!(c, '가'..='힣'));
-    let latin = text
-        .chars()
-        .filter(|c| matches!(c,'a'..='z'|'A'..='Z'|'À'..='ÿ'))
-        .count();
-    if kana {
+    if text.chars().any(kana) {
         return lang == 0 || lang == 2;
     }
-    if ko {
+    if text.chars().any(|c| matches!(c, '가'..='힣')) {
         return lang == 0 || lang == 3;
     }
-    if lang == 2 && chinese(text) {
-        return true;
+    if chinese(text) {
+        return (lang <= 1 && mixed_control(text).is_some())
+            || (lang == 2 && !looks_simplified_chinese_prose(text))
+            || (lang == 0 && japanese_label(text).is_some());
     }
-    !chinese(text) && latin >= 2 && !matches!(lang, 2 | 3)
+    (!matches!(lang, 2 | 3) && has_latin_pair(text))
+        || (lang == 0
+            && text
+                .chars()
+                .filter(|c| {
+                    matches!(c, '\u{0400}'..='\u{04ff}' | '\u{0370}'..='\u{03ff}')
+                        && c.is_alphabetic()
+                })
+                .nth(1)
+                .is_some())
 }
-static VALUES: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-r"(?i)(?:\d{4}年)?\d{1,2}月\d{1,2}日|[$€£¥]\s*\d+(?:[,.]\d+)*|\b[a-z][\w-]*\.(?:pdf|xlsx|docx|exe|txt|csv|json|step|prt)\b|https?://[a-z0-9_/:?&.%#=+-]+|[a-z]:\\[a-z0-9_\\.\-]+|[$]?\{[a-z0-9_]+\}|%[sdif]|(?:ctrl|shift|alt|win)(?:\s*\+\s*[a-z0-9]+)+|[a-z_]{2,}[-_]\d+(?:[.-]\d+)*|(?:[<>≤≥]=?\s*)?[+−-]?(?:\d+(?:[.,]\d+)*|[.]\d+)(?:\s*[/×x~–-]\s*[+−-]?\d+(?:[.,]\d+)*)*(?:[ \t]*(?:mm/min|mm/rev|mm/s|cm/min|v\s*(?:ac|dc)|rpm|[kmg]?hz|[kmg]?pa|[gmk]i?b|mm|cm|km|μm|kg|mg|ms|°[cf]|[kwμ]?v|[ma]?a|w|s|m|g|%|℃)(?-u:\b)|%)?").unwrap()
+// Distinguish pure Simplified Chinese prose from kanji-only Japanese labels
+// (such as "設定", "検索", "確認") when Japanese mode is selected manually.
+fn looks_simplified_chinese_prose(text: &str) -> bool {
+    const SIMPLIFIED_ONLY: &[char] = &[
+        '这', '们', '没', '吗', '呢', '您', '请', '点', '个', '为', '发', '经', '对', '时', '关',
+        '开', '电', '网', '车', '机', '动', '头', '书', '写', '译', '读', '认', '让', '还', '进',
+        '过', '会', '着', '从', '应', '该', '给', '吧',
+    ];
+    let hits = text.chars().filter(|c| SIMPLIFIED_ONLY.contains(c)).count();
+    hits >= 2 || (hits >= 1 && text.chars().any(|c| matches!(c, '的' | '了' | '是' | '在')))
+}
+pub(crate) static VALUES: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)(?:\d{4}年)?\d{1,2}月\d{1,2}日|[+−-]?[$€£¥]\s*\d+(?:[,.]\d+)*",
+        r"|(?-u:\b)[a-z][a-z0-9_-]*\.(?:pdf|xlsx|docx|exe|txt|csv|json|step|prt)(?-u:\b)",
+        r"|https?://[a-z0-9_/:?&.%#=+-]*[a-z0-9_/:?&%#=+-]|[a-z]:\\[a-z0-9_\\.\-]*[a-z0-9_\\-]",
+        r"|zx\s*\d+\s*xz|\{\{[a-z0-9_]+(?:\.[a-z0-9_]+)*\}\}|[$]?\{[a-z0-9_]+(?:\.[a-z0-9_]+)*\}|%(?:\d+\$)?[sdif]",
+        r"|(?-u:\b)(?:ctrl|shift|alt|win)(?:[ \t]*\+[ \t]*(?:[a-z0-9]+|[+\-=/]))+|(?-u:\b)f(?:[1-9]|1[0-9]|2[0-4])(?-u:\b)",
+        r"|[a-z_]{2,}[-_]\d+(?:[.-]\d+)*",
+        r"|(?:凌晨|上午|下午|中午)[ \t]*\d{1,2}(?::[0-5]\d|点)|(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?",
+        r"|(?:[<>≤≥]=?\s*)?[+−-]?(?:\d+(?:[.,]\d+)*|[.]\d+)(?:\s*[/×x~–-]\s*[+−-]?\d+(?:[.,]\d+)*)*",
+        r"(?:[ \t\x{a0}\x{202f}]*(?:(?:mm/min|mm/rev|[ckm]?m/s|cm/min|km/h|[gmkt]i?b/s|[km]?wh|v[ \t]*(?:ac|dc)",
+        r"|rpm|[kmg]?hz|[kmg]?pa|[gmkt]i?b|mm|cm|km|μm|kg|mg|ms|°[cf]|[kmμ]?v|[kmμ]?a|[km]?w|bar|s|m|g)(?-u:\b)|[%℃℉]))?",
+    )).unwrap()
 });
 static LIMIT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(minimum|maximum|lower limit|upper limit|最小值?|最大值?|下限|上限)\s*(?:to|is|of|设为|设置为|为|是|=|:|：)?\s*([+-]?\d+(?:[.,]\d+)?)").unwrap()
+    Regex::new(r"(?i)(minimum|maximum|lower limit|upper limit|最小值?|最大值?|下限|上限)\s*(?:to|is|of|设为|设置为|为|是|=|:|：)?\s*([+−-]?(?:\d+(?:[.,]\d+)*|[.]\d+))").unwrap()
 });
 fn roles(x: &str) -> Vec<(bool, String)> {
     let mut r = LIMIT
@@ -43,18 +114,66 @@ fn roles(x: &str) -> Vec<(bool, String)> {
                     m[1].to_lowercase().as_str(),
                     "minimum" | "lower limit" | "最小" | "最小值" | "下限"
                 ),
-                m[2].to_owned(),
+                strip_thousands_commas(&m[2]).replace('−', "-"),
             )
         })
         .collect::<Vec<_>>();
     r.sort();
     r
 }
+fn strip_thousands_commas(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b','
+            && i > 0
+            && bytes[i - 1].is_ascii_digit()
+            && i + 3 < bytes.len()
+            && bytes[i + 1..i + 4].iter().all(u8::is_ascii_digit)
+            && !bytes.get(i + 4).is_some_and(u8::is_ascii_digit)
+        {
+            i += 1;
+            continue;
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
 fn values(text: &str) -> Vec<String> {
     let normalized = canonical(text);
     let mut v = VALUES
         .find_iter(&normalized)
-        .map(|m| m.as_str().to_owned())
+        .map(|m| {
+            // Ignore typography inside a single match, never across two
+            // numbers. Keep the actual spelling for inference and unmasking.
+            let mut value = strip_thousands_commas(m.as_str()).replace('−', "-");
+            value.retain(|c| !c.is_whitespace());
+            // In a price range the dash separates two amounts. A leading
+            // sign in a balance or a refund must survive translation.
+            if value
+                .strip_prefix('-')
+                .is_some_and(|v| v.starts_with(['$', '€', '£', '¥']))
+                && normalized[..m.start()]
+                    .trim_end()
+                    .ends_with(|c: char| c.is_ascii_digit())
+            {
+                value.remove(0);
+            }
+            // A shortcut's key names are case-insensitive. Units, file names
+            // and literal placeholders keep their case.
+            if value.split_once('+').is_some_and(|(k, _)| {
+                matches!(
+                    k.to_ascii_lowercase().as_str(),
+                    "ctrl" | "shift" | "alt" | "win"
+                )
+            }) {
+                value.make_ascii_lowercase();
+            }
+            value
+        })
         .collect::<Vec<_>>();
     v.sort();
     v
@@ -70,15 +189,16 @@ fn canonical(text: &str) -> String {
         "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
     ];
     let clock = CLOCK.replace_all(text, |c: &regex::Captures| {
-        let period = if c[3].eq_ignore_ascii_case("a") {
-            "上午"
-        } else {
-            "下午"
+        let (period, hour) = match (c[3].eq_ignore_ascii_case("a"), &c[1]) {
+            (true, "12") => ("凌晨", "0"),
+            (false, "12") => ("中午", "12"),
+            (true, h) => ("上午", h),
+            (false, h) => ("下午", h),
         };
         if let Some(m) = c.get(2) {
-            format!("{period}{}:{}", &c[1], m.as_str())
+            format!("{period}{hour}:{}", m.as_str())
         } else {
-            format!("{period}{}点", &c[1])
+            format!("{period}{hour}点")
         }
     });
     static EURO_DATE: LazyLock<Regex> = LazyLock::new(|| {
@@ -89,6 +209,11 @@ fn canonical(text: &str) -> String {
     });
     static MONEY: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"([0-9][0-9,.]*[0-9]|[0-9])\s*(美元|欧元|英镑)").unwrap());
+    static PERCENT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)(\d+(?:[.,]\d+)?)\s+percent\b").unwrap());
+    static QUARTER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:a|one)[ -]quarter[ -](?:percentage[ -])?point\b").unwrap()
+    });
     let source = EURO_DATE.replace_all(&clock, |c: &regex::Captures| {
         let month = [
             "januar",
@@ -132,6 +257,12 @@ fn canonical(text: &str) -> String {
             + 1;
         format!("{} {n}月", &c[1])
     });
+    let normalized = PERCENT.replace_all(&normalized, "$1%");
+    let normalized = if text.to_ascii_lowercase().contains("interest rate") {
+        QUARTER.replace_all(&normalized, "0.25 percentage points")
+    } else {
+        normalized
+    };
     MONEY
         .replace_all(&normalized, |c: &regex::Captures| {
             format!(
@@ -147,10 +278,21 @@ fn canonical(text: &str) -> String {
         .into_owned()
 }
 fn key(s: &str) -> String {
-    s.split_whitespace()
+    let text = s
+        .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
-        .to_lowercase()
+        .to_lowercase();
+    if text.chars().any(|c| matches!(c, 'ａ'..='ｚ')) {
+        return text
+            .chars()
+            .map(|c| match c {
+                'ａ'..='ｚ' => (b'a' + (c as u32 - 'ａ' as u32) as u8) as char,
+                _ => c,
+            })
+            .collect();
+    }
+    text
 }
 pub fn verbatim(text: &str) -> bool {
     static FILE: LazyLock<Regex> = LazyLock::new(|| {
@@ -161,6 +303,9 @@ pub fn verbatim(text: &str) -> bool {
       r#"(?ix)^(?:https?\s*:\s*/|www\.|>{2,}|[a-z_]\w*\s*=\s*[^=]|traceback\s*\(|file\s*"<stdin>|[a-z]+error:|(?:def|class)\s+\w+[\(:])|^[\d\s+\-*/.()%]+\s*\#"#).unwrap()
     });
     let t = text.trim();
+    if is_slash_phrase(t) {
+        return false;
+    }
     FILE.is_match(t)
         || CODE.is_match(t)
         || t.starts_with("http:")
@@ -172,6 +317,71 @@ pub fn verbatim(text: &str) -> bool {
         || t.starts_with("Traceback ")
         || (t.starts_with('#') && t.contains(" = "))
 }
+pub(crate) fn is_slash_phrase(text: &str) -> bool {
+    const PAIRS: &[&str] = &[
+        "and/or",
+        "read/write",
+        "input/output",
+        "yes/no",
+        "on/off",
+        "true/false",
+        "enable/disable",
+        "enabled/disabled",
+        "open/close",
+        "start/stop",
+        "play/pause",
+        "show/hide",
+        "min/max",
+        "up/down",
+        "left/right",
+        "top/bottom",
+        "front/back",
+        "in/out",
+        "before/after",
+        "high/low",
+        "local/remote",
+        "public/private",
+        "client/server",
+        "request/response",
+        "send/receive",
+        "import/export",
+        "save/load",
+        "copy/paste",
+        "cut/paste",
+        "source/target",
+        "key/value",
+        "name/value",
+        "date/time",
+        "width/height",
+        "row/column",
+        "light/dark",
+        "allow/deny",
+        "accept/reject",
+        "pass/fail",
+        "add/remove",
+        "create/delete",
+        "get/set",
+        "push/pull",
+        "single/double",
+        "he/she",
+        "his/her",
+        "him/her",
+        "male/female",
+        "hot/cold",
+        "fast/slow",
+        "new/old",
+        "small/large",
+        "good/bad",
+        "buy/sell",
+        "win/loss",
+        "day/night",
+    ];
+    let lower = text.to_ascii_lowercase();
+    PAIRS.contains(&lower.as_str())
+}
+static COUNT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(fork|star|unstar|watch|issues|pull requests|security and quality)\s*(?:\((\d[\d,.]*[km]?\+?)\)|(\d[\d,.]*[km]?\+?))$").unwrap()
+});
 fn repository(lines: &[crate::vision::Line]) -> bool {
     lines.iter().any(|l| {
         let t = key(&l.text);
@@ -183,13 +393,10 @@ fn repository(lines: &[crate::vision::Line]) -> bool {
                 | "rollup merge of"
                 | "go to file"
                 | "pull requests"
-        ) || t.starts_with("pull requests (")
+        ) || (t.starts_with("pull requests") && COUNT.is_match(&t))
     })
 }
 pub fn counted_action(lines: &[crate::vision::Line], index: usize, cfg: &Config) -> Option<String> {
-    static COUNT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)^(fork|star|unstar|watch|issues|pull requests|security and quality)\s*(?:\((\d[\d,.]*[km]?\+?)\)|(\d[\d,.]*[km]?\+?))$").unwrap()
-    });
     let text = lines[index].text.trim();
     let c = COUNT.captures(text)?;
     if !repository(lines)
@@ -223,108 +430,109 @@ pub fn contextual(
 ) -> Option<&'static str> {
     let here = &lines[index];
     let word = key(&here.text);
-    if !cfg
+    if cfg
         .glossary
         .lines()
         .any(|l| !l.is_empty() && key(l.split('=').next().unwrap_or("")) == word)
     {
-        if repository(lines) {
-            if word.starts_with("- ") && word.contains(':') {
-                return Some("");
-            }
-            let r = match word.as_str() {
-                "auto merge of" => "自动合并",
-                "rollup merge of" => "批量合并",
-                "stars" => "收藏",
-                "watching" => "关注",
-                "forks" => "副本",
-                "projects" => "项目",
-                "public" => "公开",
-                "security policy" => "安全政策",
-                "activity" => "动态",
-                "custom properties" => "自定义属性",
-                "bors" | "copyright" => return Some(""),
-                "fork" => "创建分支副本",
-                "watch" => "关注",
-                "star" => "收藏",
-                "unstar" => "取消收藏",
-                "issues" => "问题",
-                "pull requests" => "合并请求",
-                "actions" => "自动化任务",
-                "insights" => "项目统计",
-                "commits" => "提交记录",
-                "releases" => "发布版本",
-                "go to file" => "查找文件",
-                "branches" => "分支",
-                "tags" => "标签",
-                "code" => "代码",
-                "contributing" => "参与贡献",
-                "contributors" => "贡献者",
-                "about" => "项目介绍",
-                "sponsor" => "赞助",
-                "readme" => "使用说明",
-                "security and quality" => "安全与质量",
-                "code of conduct" => "行为准则",
-                "agents" => "智能体",
-                "main" | "master" | "src" | "lib" | "tests" | "library" | "compiler"
-                | "licenses" | "rust" | "rust-lang" | "docs" | "examples" | "tools" | "benches"
-                | "build" | "public assets" => return Some(""),
-                _ => "",
-            };
-            if !r.is_empty() {
-                return Some(r);
-            }
+        return None;
+    }
+    if repository(lines) {
+        if word.starts_with("- ") && word.contains(':') {
+            return Some("");
         }
-        if matches!(
-            word.as_str(),
-            "space"
-                | "live"
-                | "live!"
+        let r = match word.as_str() {
+            "auto merge of" => "自动合并",
+            "rollup merge of" => "批量合并",
+            "stars" => "收藏",
+            "watching" => "关注",
+            "forks" => "副本",
+            "projects" => "项目",
+            "public" => "公开",
+            "security policy" => "安全政策",
+            "activity" => "动态",
+            "custom properties" => "自定义属性",
+            "bors" | "copyright" => return Some(""),
+            "fork" => "创建分支副本",
+            "watch" => "关注",
+            "star" => "收藏",
+            "unstar" => "取消收藏",
+            "issues" => "问题",
+            "pull requests" => "合并请求",
+            "actions" => "自动化任务",
+            "insights" => "项目统计",
+            "commits" => "提交记录",
+            "releases" => "发布版本",
+            "go to file" => "查找文件",
+            "branches" => "分支",
+            "tags" => "标签",
+            "code" => "代码",
+            "contributing" => "参与贡献",
+            "contributors" => "贡献者",
+            "about" => "项目介绍",
+            "sponsor" => "赞助",
+            "readme" => "使用说明",
+            "security and quality" => "安全与质量",
+            "code of conduct" => "行为准则",
+            "agents" => "智能体",
+            "main" | "master" | "src" | "lib" | "tests" | "library" | "compiler" | "licenses"
+            | "rust" | "rust-lang" | "docs" | "examples" | "tools" | "benches" | "build"
+            | "public assets" => return Some(""),
+            _ => "",
+        };
+        if !r.is_empty() {
+            return Some(r);
+        }
+    }
+    if matches!(
+        word.as_str(),
+        "space"
+            | "live"
+            | "live!"
+            | "world"
+            | "sport"
+            | "business"
+            | "health"
+            | "earth"
+            | "audio"
+            | "culture"
+            | "travel"
+            | "in pictures"
+            | "technology"
+            | "news"
+            | "arts"
+            | "us"
+            | "uk"
+    ) && lines.iter().any(|l| {
+        matches!(
+            key(&l.text).as_str(),
+            "news"
+                | "go to full site"
                 | "world"
-                | "sport"
-                | "business"
-                | "health"
-                | "earth"
-                | "audio"
-                | "culture"
-                | "travel"
-                | "in pictures"
-                | "technology"
-                | "news"
-                | "arts"
-                | "us"
-                | "uk"
-        ) && lines.iter().any(|l| {
-            matches!(
-                key(&l.text).as_str(),
-                "news"
-                    | "go to full site"
-                    | "world"
-                    | "npr"
-                    | "bbc news"
-                    | "us & canada"
-                    | "bbc verify"
-            )
-        }) {
-            return Some(match word.as_str() {
-                "space" => "太空",
-                "live" | "live!" => "直播",
-                "world" => "国际",
-                "sport" => "体育",
-                "business" => "财经",
-                "health" => "健康",
-                "earth" => "地球",
-                "audio" => "音频",
-                "culture" => "文化",
-                "travel" => "旅行",
-                "in pictures" => "图片新闻",
-                "technology" => "科技",
-                "news" => "新闻",
-                "arts" => "艺术",
-                "us" => "美国",
-                _ => "英国",
-            });
-        }
+                | "npr"
+                | "bbc news"
+                | "us & canada"
+                | "bbc verify"
+        )
+    }) {
+        return Some(match word.as_str() {
+            "space" => "太空",
+            "live" | "live!" => "直播",
+            "world" => "国际",
+            "sport" => "体育",
+            "business" => "财经",
+            "health" => "健康",
+            "earth" => "地球",
+            "audio" => "音频",
+            "culture" => "文化",
+            "travel" => "旅行",
+            "in pictures" => "图片新闻",
+            "technology" => "科技",
+            "news" => "新闻",
+            "arts" => "艺术",
+            "us" => "美国",
+            _ => "英国",
+        });
     }
     if here.rect.3 >= 40
         && word.ends_with(" rust")
@@ -340,6 +548,19 @@ pub fn contextual(
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '_')
         && here.text.len() <= 25
+        && !matches!(
+            word.as_str(),
+            "download"
+                | "open"
+                | "save"
+                | "upload"
+                | "copy"
+                | "delete"
+                | "rename"
+                | "share"
+                | "add"
+                | "edit"
+        )
         && lines.iter().any(|b| {
             b.rect.0 > here.rect.0 + here.rect.2
                 && b.rect.0 - here.rect.0 - here.rect.2 < here.height * 4
@@ -348,6 +569,55 @@ pub fn contextual(
         })
     {
         return Some("");
+    }
+    // These meanings depend on nearby UI labels. Return them per occurrence
+    // so a later page cannot inherit a different app's sense of the word.
+    let on_page = |hints: &[&str]| {
+        lines.iter().any(|b| {
+            if (here.rect.1 - b.rect.1).abs() > here.height.max(b.height) * 32 {
+                return false;
+            }
+            let label = b.text.to_ascii_lowercase();
+            hints.iter().any(|hint| word_at(&label, hint))
+        })
+    };
+    match word.as_str() {
+        "input volume" if on_page(&["microphone", "audio", "sound", "recording"]) => {
+            return Some("输入音量")
+        }
+        "new appointment" if on_page(&["briefing", "agenda", "calendar", "workshop"]) => {
+            return Some("新建日程")
+        }
+        "upcoming appointments" if on_page(&["briefing", "agenda", "calendar", "workshop"]) => {
+            return Some("近期日程")
+        }
+        "output volume" if on_page(&["speaker", "speakers", "audio", "sound"]) => {
+            return Some("输出音量")
+        }
+        "chart room" if on_page(&["voyage", "ship", "navigation", "harbor", "sailing"]) => {
+            return Some("海图室")
+        }
+        "chart" if on_page(&["voyage", "sailing", "nautical"]) => return Some("海图"),
+        "apply profile"
+            if on_page(&[
+                "settings",
+                "printer",
+                "profile settings",
+                "preferences",
+                "configuration",
+            ]) =>
+        {
+            return Some("应用配置")
+        }
+        "reader account" if on_page(&["library", "books", "catalog"]) => return Some("读者账户"),
+        "new arrivals" if on_page(&["library", "books"]) => return Some("新书上架"),
+        "new arrivals in science" if on_page(&["library", "books"]) => return Some("科学类新书"),
+        "search the collection" if on_page(&["library", "books"]) => return Some("搜索馆藏"),
+        "block" if on_page(&["allow", "permission", "allow access", "deny"]) => {
+            return Some("阻止")
+        }
+        "current view" if on_page(&["folders", "files", "explorer"]) => return Some("当前视图"),
+        _ => {}
     }
     let computing = lines.iter().any(|b| {
         let s = b.text.to_ascii_lowercase();
@@ -390,19 +660,23 @@ pub fn contextual(
     }
     if !matches!(
         word.as_str(),
-        "forward" | "port" | "thread" | "feed" | "current" | "operation" | "stroke" | "power check"
+        "forward"
+            | "previous"
+            | "next"
+            | "port"
+            | "thread"
+            | "feed"
+            | "current"
+            | "operation"
+            | "stroke"
+            | "power check"
+            | "notify me"
+            | "available now"
     ) {
         return None;
     }
-    if cfg
-        .glossary
-        .lines()
-        .any(|t| key(t.split('=').next().unwrap_or("")) == word)
-    {
-        return None;
-    }
     let (x, y, _, h) = here.rect;
-    let same_row = word == "forward";
+    let same_row = matches!(word.as_str(), "forward" | "previous" | "next");
     let near = lines
         .iter()
         .filter(|b| {
@@ -428,6 +702,10 @@ pub fn contextual(
         "lathe",
     ]);
     match word.as_str() {
+        "previous" if has(&["next"]) && has(&["page", "pages", "pagination"]) => Some("上一页"),
+        "next" if has(&["previous"]) && has(&["page", "pages", "pagination"]) => Some("下一页"),
+        "notify me" if has(&["out of stock", "sold out", "back in stock"]) => Some("到货通知"),
+        "available now" if has(&["add to cart", "buy now", "add to basket"]) => Some("有货"),
         "forward" if has(&["reply", "reply all"]) => Some("转发"),
         "forward" if has(&["back"]) && has(&["refresh", "reload"]) => Some("前进"),
         "port"
@@ -453,16 +731,115 @@ pub fn contextual(
         _ => None,
     }
 }
-pub fn known(text: &str, config: &Config) -> Option<String> {
+pub fn glossary(text: &str, config: &Config) -> Option<String> {
     let s = key(text);
+    let mut fallback = None;
     for line in config.glossary.lines() {
         let (a, b) = line.split_once('=').unwrap_or((line, line));
         if key(a) == s && !b.trim().is_empty() {
-            return Some(b.trim().to_owned());
+            if a.trim() == text.trim() {
+                return Some(b.trim().to_owned());
+            }
+            fallback.get_or_insert(b.trim());
         }
     }
-    if !foreign(text, config.lang) || verbatim(text) {
+    fallback.map(str::to_owned)
+}
+// Only accept an explicit handle and separator. A sign in an unrelated
+// number or command line must not be treated as a timestamp divider.
+static POST_TIME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^([ru]/[a-z0-9_-]{2,32}|@[a-z0-9_]{2,32})(?:\s+[-.·•・]\s*|\s*[·•・]\s*)(\d{1,5}) (seconds?|minutes?|hours?|days?|weeks?|months?|years?) ago$").unwrap()
+});
+pub(crate) fn post_separator(text: &str) -> Option<String> {
+    let c = POST_TIME.captures(text)?;
+    Some(format!("{} · {} {} ago", &c[1], &c[2], &c[3]))
+}
+fn time_unit(unit: &str) -> Option<&'static str> {
+    let lower = unit.to_ascii_lowercase();
+    Some(match lower.strip_suffix('s').unwrap_or(&lower) {
+        "second" => "秒",
+        "minute" => "分钟",
+        "hour" => "小时",
+        "day" => "天",
+        "week" => "周",
+        "month" => "个月",
+        "year" => "年",
+        _ => return None,
+    })
+}
+fn post_time(text: &str) -> Option<String> {
+    let c = POST_TIME.captures(text)?;
+    Some(format!("{} · {}{}前", &c[1], &c[2], time_unit(&c[3])?))
+}
+pub(crate) fn countdown(text: &str) -> Option<(&str, &'static str)> {
+    let mut parts = text.split_whitespace();
+    let n = parts.next()?;
+    if !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let unit = time_unit(parts.next()?)?;
+    let end = parts.next()?;
+    (parts.next().is_none()
+        && (end.eq_ignore_ascii_case("remaining") || end.eq_ignore_ascii_case("left")))
+    .then_some((n, unit))
+}
+pub fn known(text: &str, config: &Config) -> Option<String> {
+    if let Some(s) = glossary(text, config) {
+        return Some(s);
+    }
+    let s = key(text);
+    // Keep a Chinese UI label and its spacing intact. Only a complete,
+    // recognized control after the colon can be replaced here.
+    if config.lang <= 1 {
+        if let Some((prefix, tail)) = mixed_control(text) {
+            if let Some(translated) = known(tail, config) {
+                return Some(format!(
+                    "{prefix}{translated}{}",
+                    &text[prefix.len() + tail.len()..]
+                ));
+            }
+        }
+    }
+    if !foreign(text, config.lang)
+        || verbatim(text)
+        || text.strip_prefix("export ").is_some_and(|assignment| {
+            assignment.contains('=') && !assignment.contains(char::is_whitespace)
+        })
+    {
         return Some(text.into());
+    }
+    if matches!(config.lang, 0 | 2) {
+        if let Some(label) = japanese_label(text) {
+            return Some(label.into());
+        }
+    }
+    if config.lang <= 1 && config.glossary.trim().is_empty() {
+        if let Some((n, unit)) = countdown(&s) {
+            return Some(format!("还剩 {n} {unit}"));
+        }
+        if let Some(request) = english::scheduled_request(&s) {
+            return Some(request);
+        }
+    }
+    if text.ends_with(" ago") && text.contains(" · ") {
+        if let Some(t) = post_time(text) {
+            return Some(t);
+        }
+    }
+    static PROGRESS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(capacity|page|step|item|chapter|slide)\s*:?\s+(\d+)\s+of\s+(\d+)$")
+            .unwrap()
+    });
+    if let Some(c) = PROGRESS.captures(text.trim()) {
+        let label = match c[1].to_ascii_lowercase().as_str() {
+            "capacity" => "容量",
+            "page" => "页码",
+            "step" => "步骤",
+            "item" => "项目",
+            "chapter" => "章节",
+            _ => "幻灯片",
+        };
+        return Some(format!("{} {}/{}", label, &c[2], &c[3]));
     }
     static RAM: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)^(\d+\s*[mgt]i?b) ram$").unwrap());
@@ -475,7 +852,52 @@ pub fn known(text: &str, config: &Config) -> Option<String> {
     if let Some(c) = BYLINE.captures(text.trim()) {
         return Some(format!("作者  {}", &c[1]));
     }
-    if let Some(result) = match s.as_str() {
+    ui_label(&s).map(str::to_owned)
+}
+fn ui_label(s: &str) -> Option<&'static str> {
+    if let Some(result) = match s {
+        "add" => Some("添加"),
+        "edit" => Some("编辑"),
+        "go to definition" => Some("转到定义"),
+        "go to declaration" => Some("转到声明"),
+        "find all references" => Some("查找所有引用"),
+        "stage changes" => Some("暂存更改"),
+        "unstage changes" => Some("取消暂存"),
+        "commit changes" => Some("提交更改"),
+        "start a return" => Some("申请退货"),
+        "return an item" => Some("退货"),
+        "print return label" => Some("打印退货标签"),
+        "play/pause" => Some("播放/暂停"),
+        "yes/no" => Some("是/否"),
+        "on/off" => Some("开/关"),
+        "start/stop" => Some("启动/停止"),
+        "enable/disable" => Some("启用/禁用"),
+        "show/hide" => Some("显示/隐藏"),
+        "read/write" => Some("读/写"),
+        "play" => Some("播放"),
+        "pause" => Some("暂停"),
+        "mute" => Some("静音"),
+        "unmute" => Some("取消静音"),
+        "full screen" | "fullscreen" => Some("全屏"),
+        "exit full screen" | "exit fullscreen" => Some("退出全屏"),
+        "skip intro" => Some("跳过片头"),
+        "subtitles" => Some("字幕"),
+        "playback speed" => Some("播放速度"),
+        "reconnect" => Some("重新连接"),
+        "select all" => Some("全选"),
+        "deselect all" => Some("取消全选"),
+        "check for updates" => Some("检查更新"),
+        "startup apps" | "startup applications" | "startup programs" => Some("开机启动项"),
+        "restart now" => Some("立即重启"),
+        "remind me later" => Some("稍后提醒我"),
+        "dismiss" => Some("关闭"),
+        "dismiss all" => Some("全部关闭"),
+        "skip this version" => Some("跳过此版本"),
+        "copy to clipboard" => Some("复制到剪贴板"),
+        "move to trash" | "move to recycle bin" => Some("移到回收站"),
+        "restore defaults" | "reset to defaults" => Some("恢复默认设置"),
+        "show password" => Some("显示密码"),
+        "hide password" => Some("隐藏密码"),
         "share" => Some("分享"),
         "reply" => Some("回复"),
         "reply all" => Some("全部回复"),
@@ -489,7 +911,37 @@ pub fn known(text: &str, config: &Config) -> Option<String> {
         "community" | "community." | "community," => Some("社区"),
         "blog" => Some("博客"),
         "copy" => Some("复制"),
+        "undo" => Some("撤销"),
+        "redo" => Some("重做"),
+        "details" => Some("详情"),
+        "keep editing" => Some("继续编辑"),
+        "discard draft" => Some("丢弃草稿"),
+        "replace file" => Some("替换文件"),
+        "rename file" => Some("重命名文件"),
+        "allow this time" => Some("仅本次允许"),
+        "show in folder" => Some("在文件夹中显示"),
+        "open containing folder" => Some("打开所在文件夹"),
+        "show in file explorer" => Some("在文件资源管理器中显示"),
+        "recent downloads" => Some("最近下载"),
+        "recently visited" => Some("最近访问"),
+        "new private window" => Some("新建隐私窗口"),
+        "use recommended" => Some("使用推荐设置"),
+        "sound preferences" => Some("声音设置"),
+        "printer profile" => Some("打印机配置"),
+        "project explorer" => Some("项目资源管理器"),
+        "no changes to commit" => Some("没有可提交的更改"),
+        "build output" => Some("构建输出"),
+        "build completed successfully" | "build succeeded" | "build successful" => Some("构建成功"),
+        "build failed" => Some("构建失败"),
+        "export" => Some("导出"),
+        "import" => Some("导入"),
+        "export report" => Some("导出报告"),
+        "save draft" => Some("保存草稿"),
+        "new appointment" => Some("新建预约"),
+        "remember the current view" => Some("记住当前视图"),
         "go" => Some("前往"),
+        "ok" => Some("确定"),
+        "sí" => Some("是"),
         "table of contents" => Some("目录"),
         "previous topic" => Some("上一节"),
         "next topic" => Some("下一节"),
@@ -509,9 +961,9 @@ pub fn known(text: &str, config: &Config) -> Option<String> {
         "view all" => Some("查看全部"),
         _ => None,
     } {
-        return Some(result.to_string());
+        return Some(result);
     }
-    let t = match s.as_str() {
+    let t = match s {
         "sign in" | "log in" => "登录",
         "sign out" | "log out" => "退出登录",
         "sign up" => "注册",
@@ -520,9 +972,11 @@ pub fn known(text: &str, config: &Config) -> Option<String> {
         "show more" => "显示更多",
         "show less" => "收起",
         "add to cart" | "add to basket" | "add to bag" => "加入购物车",
-        "in stock" | "available now" => "有货",
+        "in stock" | "not out of stock" | "no longer out of stock" => "有货",
+        "not in stock" | "no longer in stock" => "暂时缺货",
+        "available now" => "现已可用",
         "sold out" => "已售罄",
-        "notify me" => "到货通知",
+        "notify me" => "通知我",
         "product id" | "product id:" => "商品编号",
         "all products" => "全部商品",
         "text-only version" => "纯文字版",
@@ -548,12 +1002,30 @@ pub fn known(text: &str, config: &Config) -> Option<String> {
         "save changes" => "保存更改",
         "apply changes" => "应用更改",
         "discard changes" => "放弃更改",
-        "try again" => "重试",
+        "try again" | "retry" => "重试",
+        "reset password" => "重置密码",
         "no results found" => "没有找到结果",
         "connection failed" => "连接失败",
         "access denied" => "访问被拒绝",
         "file not found" => "找不到文件",
         "copy link" => "复制链接",
+        "open link in new tab" => "在新标签页中打开链接",
+        "open link in new window" => "在新窗口中打开链接",
+        "copy link address" => "复制链接地址",
+        "reopen closed tab" => "重新打开关闭的标签页",
+        "new tab" => "新建标签页",
+        "close tab" => "关闭标签页",
+        "keep me signed in" => "保持登录状态",
+        "continue as guest" => "以访客身份继续",
+        "guest checkout" => "访客结账",
+        "proceed to checkout" => "去结账",
+        "manage cookie preferences" => "管理 Cookie 偏好设置",
+        "delete" => "删除",
+        "rename" => "重命名",
+        "previous" => "上一步",
+        "feed rate" => "进给速度",
+        "spindle speed" => "主轴转速",
+        "thread pitch" => "螺距",
         "show details" => "显示详情",
         "hide details" => "隐藏详情",
         "planar_mill" | "mill_planar" => "平面铣",
@@ -573,17 +1045,35 @@ pub fn known(text: &str, config: &Config) -> Option<String> {
         "welcome back!" => "欢迎回来！",
         _ => return None,
     };
-    Some(t.into())
+    Some(t)
+}
+fn word_ranges<'a>(s: &'a str, k: &'a str) -> impl Iterator<Item = std::ops::Range<usize>> + 'a {
+    let part =
+        |c: char| latin(c) || c.is_ascii_digit() || c == '_' || matches!(c, '\u{300}'..='\u{36f}');
+    let bounded = k.is_ascii() || k.chars().any(latin);
+    s.match_indices(k).filter_map(move |(i, _)| {
+        let end = i + k.len();
+        (!k.is_empty()
+            && (!bounded
+                || (!s[..i].chars().next_back().is_some_and(part)
+                    && !s[end..].chars().next().is_some_and(part))))
+        .then_some(i..end)
+    })
 }
 fn word_at(s: &str, k: &str) -> bool {
-    if k.is_empty() {
-        return false;
-    }
-    let part = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    s.match_indices(k).any(|(i, _)| {
-        !k.is_ascii()
-            || (!s[..i].chars().next_back().is_some_and(part)
-                && !s[i + k.len()..].chars().next().is_some_and(part))
+    word_ranges(s, k).next().is_some()
+}
+// Keep the negator with the inventory phrase. A price or stock symbol
+// alone is not an indication that an item is available.
+static STOCK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?:(not|no longer|(?:is|are|was|were)n['’]t) (?:(?:currently|now|yet|presently|actually|still) )?)?(in|out of) stock\b").unwrap()
+});
+fn inventory(text: &str) -> impl Iterator<Item = (&str, bool)> {
+    STOCK.captures_iter(text).map(|c| {
+        (
+            c.get(0).unwrap().as_str(),
+            (&c[2] == "in") ^ c.get(1).is_some(),
+        )
     })
 }
 fn terms(text: &str, g: &str) -> Vec<(String, String)> {
@@ -592,12 +1082,14 @@ fn terms(text: &str, g: &str) -> Vec<(String, String)> {
     let mut add = |k: &str, v: &str| {
         let k = k.trim();
         let v = v.trim();
+        let needle = k.to_lowercase();
         if !v.is_empty()
-            && word_at(&lower, &k.to_lowercase())
+            && !needle.is_empty()
+            && word_at(&lower, &needle)
             && out.len() < 12
             && !out.iter().any(|(other, _): &(String, String)| {
-                other.to_lowercase().contains(&k.to_lowercase())
-                    || k.to_lowercase().contains(&other.to_lowercase())
+                let other = other.to_lowercase();
+                word_at(&other, &needle) || word_at(&needle, &other)
             })
         {
             out.push((k.to_string(), v.to_string()));
@@ -605,10 +1097,52 @@ fn terms(text: &str, g: &str) -> Vec<(String, String)> {
     };
     for l in g.lines() {
         let (a, b) = l.split_once('=').unwrap_or((l, l));
+        let k = a.trim();
+        // A case-sensitive match wins over a second spelling of the same
+        // user term (US/us). Keep the usual insensitive fallback otherwise.
+        let folded = k.to_lowercase();
+        if folded.is_empty() || !word_at(&lower, &folded) {
+            continue;
+        }
+        if matches!(folded.as_str(), "in stock" | "out of stock")
+            && !inventory(&lower).any(|(phrase, _)| phrase == folded)
+        {
+            continue;
+        }
+        if !word_at(text, k)
+            && g.lines().any(|line| {
+                let (other, v) = line.split_once('=').unwrap_or((line, line));
+                !v.trim().is_empty()
+                    && k.eq_ignore_ascii_case(other.trim())
+                    && word_at(text, other.trim())
+            })
+        {
+            continue;
+        }
         add(a, b)
     }
+    for (phrase, available) in inventory(&lower) {
+        add(phrase, if available { "有货" } else { "缺货" });
+    }
+    english::hints(&lower, &mut add);
     if lower.contains("only if") {
         add("only if", "只有")
+    }
+    static PRESS_KEY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\bpress\s+(?:(?:ctrl|shift|alt|win)\s*\+|f(?:[1-9]|1[0-9]|2[0-4])\b)").unwrap()
+    });
+    if PRESS_KEY.is_match(&lower) {
+        add("press", "按")
+    }
+    static THRESHOLD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b(above|below|over)\s+([$€£¥]?)\s*[+-]?\d").unwrap());
+    for cap in THRESHOLD.captures_iter(&lower) {
+        match &cap[1] {
+            "above" => add("above", "高于"),
+            "below" => add("below", "低于"),
+            "over" if !cap[2].is_empty() => add("over", "超过"),
+            _ => {}
+        }
     }
     if text.starts_with("LIVE ") && text.len() > 70 {
         add("LIVE", "实时报道")
@@ -620,8 +1154,6 @@ fn terms(text: &str, g: &str) -> Vec<(String, String)> {
         ("twins constellation", "双子座"),
         ("Geminids", "双子座流星雨"),
         ("Raspberry Pi", "树莓派"),
-        ("out of stock", "缺货"),
-        ("in stock", "有货"),
         ("Rustlings course", "Rustlings 课程"),
         ("Rustlings", "Rustlings"),
         ("Rust by Example", "Rust by Example"),
@@ -630,6 +1162,12 @@ fn terms(text: &str, g: &str) -> Vec<(String, String)> {
         ("standard library", "标准库"),
         ("floating-point number", "浮点数"),
         ("floating point", "浮点"),
+        ("worker thread", "工作线程"),
+        ("worker threads", "工作线程"),
+        ("pull requests", "合并请求"),
+        ("pull request", "合并请求"),
+        ("로그아웃", "退出登录"),
+        ("saved my day", "帮了我大忙"),
         ("business days", "工作日"),
         ("check out as a guest", "以访客身份结账"),
         ("guest checkout", "访客结账"),
@@ -668,6 +1206,200 @@ fn terms(text: &str, g: &str) -> Vec<(String, String)> {
         add(a, b)
     }
     let any = |keys: &[&str]| keys.iter().any(|v| lower.contains(v));
+    if word_at(&lower, "draft") || word_at(&lower, "drafts") {
+        add("sending", "发送");
+        add("send", "发送");
+        if [
+            "email", "message", "send", "sent", "sending", "unsent", "online", "offline",
+            "discard", "close", "save", "saved", "folder",
+        ]
+        .iter()
+        .any(|k| word_at(&lower, k))
+            && !any(&[
+                "cold draft",
+                "air draft",
+                "draft beer",
+                "draft contract",
+                "draft law",
+            ])
+        {
+            add("draft", "草稿");
+            add("drafts", "草稿");
+        }
+    }
+    if lower.starts_with("export ")
+        && [
+            "report", "file", "files", "settings", "csv", "data", "pdf", "image",
+        ]
+        .iter()
+        .any(|k| word_at(&lower, k))
+        && !any(&[
+            "export sales",
+            "export tax",
+            "export trade",
+            "export prices",
+        ])
+    {
+        add("export", "导出");
+    }
+    if word_at(&lower, "rpm") || any(&["machining", "milling", "spindle", "feed rate"]) {
+        add("first pass", "首次走刀");
+    }
+    if word_at(&lower, "durability") && (word_at(&lower, "points") || word_at(&lower, "restores")) {
+        add("durability", "耐久度");
+    }
+    if any(&["ctrl key", "shift key", "alt key", "escape key"]) {
+        for k in ["Ctrl", "Alt", "Shift"] {
+            if word_at(&lower, &format!("{} key", k.to_ascii_lowercase())) {
+                add(k, k);
+            }
+        }
+    }
+    if any(&[
+        "files ",
+        "backup",
+        "settings",
+        "device",
+        "software",
+        "application",
+        "version",
+    ]) {
+        add("up to date", "最新");
+    }
+    if any(&["sensor", "device", "printer", "server", "connection"]) {
+        add("online", "在线");
+        add("offline", "离线");
+    }
+    if any(&["service", "server", "client", "http"]) {
+        add("requests", "请求");
+    }
+    if any(&[
+        "upload",
+        "download",
+        "file transfer",
+        "data transfer",
+        "transfer speed",
+        "transfer will stop",
+    ]) && !any(&["payment", "bank", "funds", "balance", "money"])
+    {
+        add("transfer", "传输");
+    }
+    if word_at(&lower, "icon") {
+        add("preview icon", "预览图标");
+        if lower
+            .trim_end_matches(['.', '!'])
+            .ends_with("using the default")
+        {
+            add("the default", "默认图标");
+        }
+    }
+    if any(&["setup", "installation", "settings"]) {
+        add("walk me through", "一步步");
+    }
+    if word_at(&lower, "file") || word_at(&lower, "files") {
+        add("attach", "附加");
+        add("attached", "附加");
+    }
+    if ["screen", "display", "monitor"]
+        .iter()
+        .any(|n| word_at(&lower, n))
+    {
+        add("went blank", "没画面了");
+        add("goes blank", "没有画面");
+        add("goes black", "黑屏");
+        add("went black", "黑屏");
+        add("stays black", "一直黑屏");
+    }
+    if [
+        "computer", "laptop", "machine", "pc", "monitor", "device", "screen", "display",
+    ]
+    .iter()
+    .any(|k| word_at(&lower, k))
+    {
+        if word_at(&lower, "sleep overnight") {
+            add("sleep overnight", "睡眠一夜");
+        } else {
+            add("from sleep", "从睡眠模式");
+        }
+        if any(&["from sleep", "sleep mode", "from hibernation"]) {
+            add("waking", "唤醒");
+            add("wake", "唤醒");
+            add("woke", "唤醒");
+            add("the machine", "电脑");
+        }
+        add("sleep mode", "睡眠模式");
+        add("hibernate", "休眠");
+    }
+    if lower.contains("every other ") {
+        for (day, name) in [
+            ("monday", "一"),
+            ("tuesday", "二"),
+            ("wednesday", "三"),
+            ("thursday", "四"),
+            ("friday", "五"),
+            ("saturday", "六"),
+            ("sunday", "日"),
+        ] {
+            add(
+                &format!("every other {day}"),
+                &format!("每隔一周的周{name}"),
+            );
+        }
+    }
+    if lower.contains("late next ") {
+        for (season, name) in [
+            ("spring", "春末"),
+            ("summer", "夏末"),
+            ("autumn", "秋末"),
+            ("fall", "秋末"),
+            ("winter", "冬末"),
+        ] {
+            add(&format!("late next {season}"), &format!("来年{name}"));
+        }
+    }
+    if word_at(&lower, "volunteers") {
+        add("volunteers are always welcome", "随时欢迎志愿者");
+    }
+    if word_at(&lower, "tickets") || word_at(&lower, "seats") {
+        if !any(&["price", "discount", "%", "off ", "half", "cheaper"]) {
+            add("on sale", "开售");
+        }
+        add("available seats", "可选座位");
+    }
+    if any(&[
+        "friday",
+        "saturday",
+        "sunday",
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+    ]) && any(&["children", "passengers", "seniors"])
+    {
+        let fare = if any(&["airline", "flight", "plane", "airport"]) {
+            "免费乘机"
+        } else if any(&["train", "rail", "bus", "metro"]) {
+            "免费乘车"
+        } else {
+            "免费出行"
+        };
+        add("travel free", fare);
+    }
+    if word_at(&lower, "pull requests")
+        || word_at(&lower, "pull request")
+        || word_at(&lower, "repository")
+    {
+        add("open an issue", "提交问题");
+    }
+    if word_at(&lower, "keyboard") || word_at(&lower, "keys") || word_at(&lower, "press") {
+        add("shortcut", "快捷键");
+        add("shortcuts", "快捷键");
+    }
+    if any(&["antes de", "antes del"])
+        && (word_at(&lower, "horas") || word_at(&lower, "días") || word_at(&lower, "minutos"))
+    {
+        add("hasta", "最迟");
+    }
     if any(&["discount", "promo", "coupon", "use code", "% off"]) {
         static PROMO: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(
@@ -691,7 +1423,7 @@ fn terms(text: &str, g: &str) -> Vec<(String, String)> {
         "calculator",
         "commands",
         "prompt",
-        "code",
+        "source code",
         "programming",
     ]) {
         add("interpreter", "解释器");
@@ -782,8 +1514,13 @@ fn acceptable(source: &str, target: &str, refs: &[(String, String)]) -> bool {
                 with_hours.push((i + 1).to_string())
             }
         }
-        if normalized.contains("until noon") && dst.iter().any(|n| n == "12") {
-            with_hours.push("12".to_string())
+        if normalized.contains("until noon") {
+            if let Some(v) = dst
+                .iter()
+                .find(|n| matches!(n.as_str(), "12" | "中午12点" | "中午12:00"))
+            {
+                with_hours.push(v.clone())
+            }
         }
         with_hours.sort();
         if with_hours != dst {
@@ -795,8 +1532,40 @@ fn acceptable(source: &str, target: &str, refs: &[(String, String)]) -> bool {
     {
         return false;
     }
-    if s.contains("out of stock") && target.contains("有货") && !s.contains("in stock") {
-        return false;
+    let mut stock = inventory(&s);
+    if let Some((_, available)) = stock.next() {
+        if stock.all(|(_, a)| a == available) {
+            let unavailable = [
+                "缺货",
+                "无货",
+                "售罄",
+                "售空",
+                "卖完",
+                "没有货",
+                "没有现货",
+                "无现货",
+                "暂无现货",
+                "暂无库存",
+                "没有库存",
+                "暂无存货",
+                "无库存",
+                "没货",
+            ]
+            .iter()
+            .any(|w| target.contains(w));
+            let present = ["有货", "有现货", "有库存", "现货供应", "库存充足"]
+                .iter()
+                .any(|w| target.contains(w));
+            let restored = ["不再缺货", "不缺货", "并未缺货", "没有缺货", "并非缺货"]
+                .iter()
+                .any(|v| target.contains(v));
+            if (available && unavailable && !restored)
+                || (!available && restored)
+                || (!available && present && !unavailable)
+            {
+                return false;
+            }
+        }
     }
     if target.chars().any(|c| matches!(c, '가'..='힣'))
         && !source.chars().any(|c| matches!(c, '가'..='힣'))
@@ -826,7 +1595,28 @@ fn acceptable(source: &str, target: &str, refs: &[(String, String)]) -> bool {
     {
         return false;
     }
-    if s.contains("except ") && !target.contains(['除', '外']) && !target.contains("只有") {
+    if word_at(&s, "except")
+        && !(target.contains('除') && target.contains('外'))
+        && ![
+            "例外",
+            "除去",
+            "不含",
+            "不包括",
+            "不包含",
+            "不适用",
+            "只有",
+            "保留",
+            "唯独",
+            "以外",
+            "之外",
+            "除开",
+            "但不",
+            "除非",
+            "跳过",
+        ]
+        .iter()
+        .any(|v| target.contains(v))
+    {
         return false;
     }
     if word_at(&s, "only")
@@ -856,13 +1646,28 @@ fn acceptable(source: &str, target: &str, refs: &[(String, String)]) -> bool {
     {
         return false;
     }
-    let negated = target.contains(['不', '未', '免', '无', '别', '莫', '禁', '勿', '没', '才']);
-    if (s.starts_with("do not ")
-        || s.starts_with("don't ")
-        || s.contains("will not ")
-        || s.contains("not refundable")
-        || s.contains("must not "))
-        && !negated
+    let negated = target.contains(['不', '未', '无', '莫', '禁', '勿', '没'])
+        || target.starts_with('别')
+        || ["请别", "千万别", "先别", "，别", "。别", "避免"]
+            .iter()
+            .any(|w| target.contains(w))
+        || (s.contains(" until ") && target.contains('才'));
+    if !negated
+        && [
+            "do not",
+            "don't",
+            "don’t",
+            "will not",
+            "not refundable",
+            "must not",
+            "never",
+            "cannot",
+            "does not",
+            "can't",
+            "can’t",
+        ]
+        .iter()
+        .any(|k| word_at(&s, k))
     {
         return false;
     }
@@ -882,10 +1687,10 @@ fn acceptable(source: &str, target: &str, refs: &[(String, String)]) -> bool {
     {
         return false;
     }
-    if s.contains(" at least ") && target.contains("最多") && !s.contains("at most") {
+    if word_at(&s, "at least") && target.contains("最多") && !s.contains("at most") {
         return false;
     }
-    if s.contains(" at most ") && target.contains("至少") && !s.contains("at least") {
+    if word_at(&s, "at most") && target.contains("至少") && !s.contains("at least") {
         return false;
     }
     if (s.contains("below ") && target.contains("高于") && !target.contains("不高于"))
@@ -894,29 +1699,95 @@ fn acceptable(source: &str, target: &str, refs: &[(String, String)]) -> bool {
         return false;
     }
     if !refs.iter().all(|(k, v)| {
-        target.contains(v) || (k == "only if" && v == "只有" && target.contains("仅当"))
+        word_at(target, v)
+            || (k == v
+                && matches!(v.as_str(), "Shift" | "Ctrl" | "Alt")
+                && word_at(&target.to_ascii_lowercase(), &v.to_ascii_lowercase()))
+            || (k == "attached" && v == "附加" && target.contains("附件"))
+            || (k == "only if" && v == "只有" && target.contains("仅当"))
+            || (v == "有货"
+                && inventory(&k.to_ascii_lowercase()).any(|(_, a)| a)
+                && [
+                    "有现货",
+                    "有库存",
+                    "现货供应",
+                    "库存充足",
+                    "不再缺货",
+                    "不缺货",
+                    "并未缺货",
+                    "没有缺货",
+                    "并非缺货",
+                ]
+                .iter()
+                .any(|v| target.contains(v)))
+            || (v == "缺货"
+                && inventory(&k.to_ascii_lowercase()).any(|(_, a)| !a)
+                && [
+                    "无货",
+                    "没有现货",
+                    "暂无现货",
+                    "没货",
+                    "无库存",
+                    "暂时无货",
+                    "售罄",
+                    "售空",
+                    "卖完",
+                    "没有货",
+                    "暂无库存",
+                    "没有库存",
+                ]
+                .iter()
+                .any(|w| target.contains(w)))
     }) {
         return false;
     }
-    let mut prose = source.to_owned();
+    // Use the same case and word boundaries as the prompt's glossary lookup.
+    let mut prose = s.clone();
     let mut z = target.to_owned();
     for (k, v) in refs {
-        prose = prose.replace(k, "");
+        let needle = k.to_lowercase();
+        let ranges: Vec<_> = word_ranges(&prose, &needle).collect();
+        for r in ranges.into_iter().rev() {
+            prose.replace_range(r, " ");
+        }
         z = z.replacen(v, "", 1)
     }
     let prose = VALUES.replace_all(&prose, " ");
     let must = prose
         .split_whitespace()
-        .filter(|x| x.chars().any(|c| c.is_lowercase()))
-        .count()
-        >= 2
-        || prose.chars().any(|c| matches!(c,'ぁ'..='ヺ'|'가'..='힣'))
-        || prose.contains(" Sie ");
+        .filter(|x| x.chars().any(char::is_alphabetic))
+        .nth(1)
+        .is_some()
+        && (source
+            .split_whitespace()
+            .filter(|w| w.chars().any(char::is_lowercase))
+            .nth(1)
+            .is_some()
+            || (!source.chars().any(char::is_lowercase)
+                && prose
+                    .split_whitespace()
+                    .any(|w| w.chars().filter(|&c| latin(c)).count() >= 5)))
+        || prose.chars().any(|c| kana(c) || matches!(c, '가'..='힣'))
+        || matches!(
+            prose.trim().trim_end_matches(['.', '!', '…']),
+            "retry"
+                | "timeout"
+                | "continue"
+                | "cancel"
+                | "download"
+                | "install"
+                | "restart"
+                | "save"
+        );
     !must || (chinese(&z) && !source.trim().eq_ignore_ascii_case(target.trim()))
 }
+static TOKEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)ZX\s*(\d+)\s*XZ").unwrap());
 fn mask(s: &str) -> (String, Vec<String>) {
     let mut parts = vec![];
     let input = canonical(s);
+    if TOKEN.is_match(&input) {
+        return (input, parts);
+    }
     let masked = VALUES
         .replace_all(&input, |m: &regex::Captures| {
             parts.push(m[0].to_owned());
@@ -925,11 +1796,28 @@ fn mask(s: &str) -> (String, Vec<String>) {
         .into_owned();
     (masked, parts)
 }
-fn unmask(mut s: String, items: &[String]) -> String {
-    for (i, x) in items.iter().enumerate() {
-        s = s.replace(&format!("ZX{}XZ", i + 1), x)
+fn unmask(s: String, items: &[String]) -> String {
+    if items.is_empty() {
+        return s;
     }
-    s
+    let mut seen = vec![false; items.len()];
+    let mut valid = true;
+    let answer = TOKEN
+        .replace_all(&s, |cap: &regex::Captures| {
+            let i = cap[1].parse::<usize>().unwrap_or(0);
+            if i == 0 || i > items.len() || seen[i - 1] {
+                valid = false;
+                return "";
+            }
+            seen[i - 1] = true;
+            items[i - 1].as_str()
+        })
+        .into_owned();
+    if valid && seen.iter().all(|&v| v) {
+        answer
+    } else {
+        String::new()
+    }
 }
 fn inclusive_date(source: &str) -> Option<String> {
     static DATE: LazyLock<Regex> =
@@ -947,7 +1835,7 @@ fn inclusive_date(source: &str) -> Option<String> {
 fn tidy(s: String) -> String {
     static BUSINESS: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"工作日\s*(\d+)\s*内|(\d+)\s*工作日").unwrap());
-    BUSINESS
+    let s = BUSINESS
         .replace_all(&s, |m: &regex::Captures| {
             if let Some(x) = m.get(1) {
                 format!("{}个工作日内", x.as_str())
@@ -955,7 +1843,32 @@ fn tidy(s: String) -> String {
                 format!("{}个工作日", &m[2])
             }
         })
-        .into_owned()
+        .into_owned();
+    let s = s
+        .replace("只有有至少", "只有至少有")
+        .replace("在睡眠模式下睡眠", "睡眠")
+        .replace("在休眠模式下休眠", "休眠");
+    static ONLINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"都在在线([。！]?)$").unwrap());
+    let s = ONLINE.replace(&s, "均在线$1").into_owned();
+    // A nested time clause can produce two consecutive "after" markers.
+    // Limit the edit to the device that is explicitly being woken.
+    static WAKE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r"在?((?:睡眠|休眠)(?:一夜|一晚|[0-9一二三四五六七八九十几]+(?:小时|分钟)))后[，,]?唤醒((?:笔记本|平板)?电脑|设备|机器)后"
+    ).unwrap()
+    });
+    let s = WAKE.replace(&s, "唤醒${1}的${2}后").into_owned();
+    // Remove stray spaces around Chinese punctuation. Preserve newlines,
+    // Latin word boundaries, and spaces between numbers and units.
+    if !s.contains(' ') || !chinese(&s) {
+        return s;
+    }
+    static BEFORE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r" +([，。！？；：、）”」])").unwrap());
+    static AFTER: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"([，。！？；：、（“「]) +([\p{Han}])").unwrap());
+    let clean = BEFORE.replace_all(&s, "$1");
+    AFTER.replace_all(&clean, "$1$2").into_owned()
 }
 fn include_last_day(source: &str, mut answer: String) -> String {
     let Some(date) = inclusive_date(source) else {
@@ -995,24 +1908,82 @@ fn news_location(source: &str, target: String) -> String {
         .replace_all(&target, |c: &regex::Captures| format!("在{}遇害", &c[1]))
         .into_owned()
 }
+fn event_reminder(text: &str) -> Option<String> {
+    // An event trigger can otherwise turn into a question about its time.
+    // Leave questions, quoted strings and multi-sentence requests alone.
+    static EVENT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r"(?i)^(?:please )?remind me when ([\p{L}\p{N} '’_-]+ (?:starts|begins|opens|arrives|ends|finishes|expires|is ready|is available))[.!]?$"
+    ).unwrap()
+    });
+    let m = EVENT.captures(text.trim())?;
+    Some(format!("When {}, remind me.", &m[1]))
+}
+fn local_input(source: &str) -> String {
+    // A repeated ambiguous noun cannot be disambiguated by one glossary
+    // entry. Constrain only the physical location and leave the subject alone.
+    static BANK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)\b(sit|sitting|sat|stood|standing|picnicked) on the bank([,.!?;]|$| and\b)",
+        )
+        .unwrap()
+    });
+    if let Some(s) = event_reminder(source) {
+        return s;
+    }
+    let input = canonical(source);
+    static ATTACHMENT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^only (files? [\w ,%<>.µ-]+) can be attached([.!]?)$").unwrap()
+    });
+    if let Some(c) = ATTACHMENT.captures(&input) {
+        return format!("You can only attach {}{}", &c[1], &c[2]);
+    }
+    // In a wake event the device was sleeping overnight. Keep "overnight"
+    // next to its subject, rather than implying the speaker lost sleep.
+    static WAKE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r"(?i)\bafter waking ((?:the |my |your |our )?(?:machine|computer|laptop|pc|device|tablet)) from sleep overnight\b"
+    ).unwrap()
+    });
+    if let Some(event) = WAKE.find(&input) {
+        return WAKE
+            .replace(
+                &input,
+                if event.start() == 0 {
+                    "After waking $1 following a full night of sleep"
+                } else {
+                    "after waking $1 following a full night of sleep"
+                },
+            )
+            .into_owned();
+    }
+    BANK.replace_all(&input, "$1 on the riverbank$2")
+        .into_owned()
+}
 fn hy(server: &Server, source: &str, refs: &[(String, String)]) -> Result<String> {
     for round in 0..2 {
         let (text, kept) = if round == 1 {
             mask(source)
         } else {
-            (canonical(source), vec![])
+            let input = if refs
+                .iter()
+                .any(|(k, _)| word_at(&k.to_ascii_lowercase(), "bank"))
+            {
+                canonical(source)
+            } else {
+                local_input(source)
+            };
+            (input, vec![])
         };
         let mut rules = refs
             .iter()
             .map(|(a, b)| format!("{a} 翻译成 {b}"))
             .collect::<Vec<_>>();
         if round == 0 {
-            rules.extend(
-                values(source)
-                    .iter()
-                    .take(12)
-                    .map(|s| format!("{s} 翻译成 {s}")),
-            )
+            rules.extend(VALUES.find_iter(&text).take(12).map(|m| {
+                let s = m.as_str();
+                format!("{s} 翻译成 {s}")
+            }))
         } else {
             for i in 1..=kept.len() {
                 rules.push(format!("ZX{i}XZ 翻译成 ZX{i}XZ"))
@@ -1023,9 +1994,9 @@ fn hy(server: &Server, source: &str, refs: &[(String, String)]) -> Result<String
         } else {
             format!("参考下面的翻译：\n{}\n\n", rules.join("\n"))
         };
-        let prompt = if round == 0 && !source.chars().any(|c| matches!(c,'ぁ'..='ヺ'|'가'..='힣'))
+        let prompt = if round == 0 && !source.chars().any(|c| kana(c) || matches!(c, '가'..='힣'))
         {
-            format!("{prefix}请将以下文本翻译为简体中文。注意翻译的风格要严格符合【用日常用语和短句，准确保留原文的条件、否定、数字、单位、专有名词和代码。只输出译文】\n\n{text}")
+            format!("{prefix}请将以下文本翻译为简体中文。注意翻译的风格要严格符合【用自然流畅的现代汉语，按上下文理解多义词和习语。保留原意、否定、条件、数字、单位和专名。只输出译文】\n\n{text}")
         } else {
             format!("{prefix}将以下文本翻译为简体中文，注意只需要输出翻译后的结果，不要额外解释：\n\n{text}")
         };
@@ -1043,6 +2014,13 @@ fn indexed(raw: &str, len: usize) -> BTreeMap<usize, String> {
     if let (Some(l), Some(r)) = (raw.find('['), raw.rfind(']')) {
         if l < r {
             if let Ok(rows) = serde_json::from_str::<Vec<Value>>(&raw[l..=r]) {
+                // Reject a one-based batch as a whole. Accepting individual
+                // in-range IDs would attach the translations to wrong rows.
+                if rows.iter().any(|r| r["id"].as_u64() == Some(len as u64))
+                    && !rows.iter().any(|r| r["id"].as_u64() == Some(0))
+                {
+                    return out;
+                }
                 for row in rows {
                     let Some(i) = row["id"].as_u64().map(|i| i as usize).filter(|i| *i < len)
                     else {
@@ -1142,7 +2120,15 @@ pub fn batch(server: &Server, cfg: &Config, inputs: &[String]) -> Result<HashMap
                     mask(source)
                 };
                 let t = terms(source, &cfg.glossary);
-                rows.push(json!({"id":i,"text":text,"terms":t,"keep":if round==0{values(&text)}else{(1..=m.len()).map(|i|format!("ZX{i}XZ")).collect()}}));
+                let keep: Vec<String> = if round == 0 {
+                    VALUES
+                        .find_iter(&canonical(&text))
+                        .map(|m| m.as_str().to_owned())
+                        .collect()
+                } else {
+                    (1..=m.len()).map(|i| format!("ZX{i}XZ")).collect()
+                };
+                rows.push(json!({"id":i,"text":text,"terms":t,"keep":keep}));
                 refs.push(t);
                 masks.push(m);
             }
@@ -1159,7 +2145,10 @@ pub fn batch(server: &Server, cfg: &Config, inputs: &[String]) -> Result<HashMap
                 Err(_) => break,
             };
             for (i, text) in indexed(&raw, pending.len()) {
-                let ans = news_location(pending[i], unmask(text, &masks[i]));
+                let ans = news_location(
+                    pending[i],
+                    include_last_day(pending[i], tidy(unmask(text, &masks[i]))),
+                );
                 if acceptable(pending[i], &ans, &refs[i]) {
                     out.insert(pending[i].clone(), ans);
                 }
@@ -1172,12 +2161,294 @@ pub fn batch(server: &Server, cfg: &Config, inputs: &[String]) -> Result<HashMap
 mod tests {
     use super::*;
     #[test]
+    fn file_actions_pagination_and_repository_counts_use_context() {
+        let row = |x, t: &str| crate::vision::Line {
+            rect: (x, 0, 80, 20),
+            height: 20,
+            text: t.into(),
+            translated: String::new(),
+            color: 0,
+            cell: None,
+        };
+        let mut cfg = Config::default();
+        let repo = [
+            row(0, "Issues 3"),
+            row(100, "Pull requests 12"),
+            row(200, "Star 2.5k"),
+        ];
+        assert_eq!(counted_action(&repo, 2, &cfg).as_deref(), Some("收藏 2.5k"));
+        assert_eq!(
+            counted_action(&repo, 1, &cfg).as_deref(),
+            Some("合并请求 12")
+        );
+        assert_eq!(counted_action(&repo[..1], 0, &cfg), None);
+        let pager = [row(0, "Previous"), row(100, "Page 1"), row(200, "Next")];
+        assert_eq!(contextual(&pager, 0, &cfg), Some("上一页"));
+        assert_eq!(contextual(&pager, 2, &cfg), Some("下一页"));
+        assert_eq!(known("Next", &cfg).as_deref(), Some("下一步"));
+        let mut pair = [row(0, "owner"), row(100, "example.pdf")];
+        assert_eq!(contextual(&pair, 0, &cfg), Some(""));
+        pair[0] = row(0, "Download");
+        assert_eq!(contextual(&pair, 0, &cfg), None);
+        assert_eq!(known(&pair[0].text, &cfg).as_deref(), Some("下载"));
+        assert_eq!(known(&pair[1].text, &cfg).as_deref(), Some("example.pdf"));
+        cfg.glossary = "Download=下载文件\nowner=所有者\nNext=继续".into();
+        assert_eq!(contextual(&pager, 2, &cfg), None);
+        assert_eq!(known(&pair[0].text, &cfg).as_deref(), Some("下载文件"));
+        pair[0] = row(0, "owner");
+        assert_eq!(contextual(&pair, 0, &cfg), None);
+        assert_eq!(known(&pair[0].text, &cfg).as_deref(), Some("所有者"));
+    }
+    #[test]
+    fn time_and_technical_terms_keep_their_context() {
+        assert_eq!(
+            local_input("Only files under 5 MB can be attached."),
+            "You can only attach files under 5 MB."
+        );
+        assert_eq!(
+            local_input("Only one person can be attached."),
+            "Only one person can be attached."
+        );
+        assert_eq!(canonical("12:01 am"), "凌晨0:01");
+        assert_eq!(canonical("12 pm"), "中午12点");
+        assert!(!acceptable("Closes at 5:30 PM.", "5:30 关闭。", &[]));
+        assert!(!acceptable("Closes at 5:30 PM.", "上午5:30 关闭。", &[]));
+        assert!(acceptable("Closes at 5:30 PM.", "下午 5:30 关闭。", &[]));
+        assert_eq!(
+            local_input("After waking my laptop from sleep overnight, I saw an error."),
+            "After waking my laptop following a full night of sleep, I saw an error."
+        );
+        assert_eq!(
+            local_input("I felt tired after waking the baby from sleep overnight."),
+            "I felt tired after waking the baby from sleep overnight."
+        );
+        let s = "After waking my laptop from sleep overnight, I saw an error.";
+        let refs = terms(s, "");
+        assert!(acceptable(
+            s,
+            "唤醒睡眠一夜的笔记本电脑后，我看到了错误提示。",
+            &refs
+        ));
+        assert!(!acceptable(
+            s,
+            "笔记本电脑睡眠一夜后重启时，我看到了错误提示。",
+            &refs
+        ));
+        assert!(
+            terms("The airline lets children travel free on Sundays.", "")
+                .iter()
+                .any(|(_, v)| v == "免费乘机")
+        );
+        assert!(!acceptable("Starts at 10:12.", "12:10 开始。", &[]));
+        for (s, term) in [
+            ("Can my laptop sleep overnight?", "睡眠一夜"),
+            ("The team meets every other Monday.", "每隔一周的周一"),
+            ("The work ends late next summer.", "来年夏末"),
+            ("Volunteers are always welcome.", "随时欢迎志愿者"),
+        ] {
+            assert!(terms(s, "").iter().any(|(_, t)| t == term), "{s}");
+        }
+        for s in [
+            "I couldn't sleep overnight.",
+            "I asked every other guest.",
+            "Bring your winter coat.",
+            "Volunteers will arrive soon.",
+        ] {
+            assert!(terms(s, "").is_empty(), "{s}");
+        }
+        assert_eq!(tidy("传感器都在在线。".into()), "传感器均在线。");
+        assert_eq!(
+            tidy("电脑在睡眠模式下睡眠三小时。".into()),
+            "电脑睡眠三小时。"
+        );
+        assert_eq!(tidy("大家都在在线会议中。".into()), "大家都在在线会议中。");
+    }
+    #[test]
+    fn values_guard_paths_shortcuts_and_price_signs() {
+        for (source, good, bad) in [
+            (
+                "Net change: -$12.50.",
+                "净变动为-12.50美元。",
+                "净变动为12.50美元。",
+            ),
+            (
+                "Prices are $5-$10.",
+                "价格为5美元至10美元。",
+                "价格为5美元至12美元。",
+            ),
+            (
+                "Set minimum to 1,000.25 mm and maximum to 1,000.75 mm.",
+                "最小值为1000.25 mm，最大值为1000.75 mm。",
+                "最小值为1,000.75 mm，最大值为1,000.25 mm。",
+            ),
+            (
+                r"Open C:\Temp\report.pdf.",
+                r"打开 C:\Temp\report.pdf。",
+                r"打开 C:\Temp\result.pdf。",
+            ),
+            (
+                "Show {{user.name}} in the header.",
+                "在页眉中显示 {{user.name}}。",
+                "在页眉中显示 {{user.id}}。",
+            ),
+            (
+                "Open https://example.org/index.html.",
+                "打开 https://example.org/index.html。",
+                "打开 https://example.org/。",
+            ),
+            (
+                "Press Ctrl++ to zoom in.",
+                "按 CTRL + + 放大。",
+                "按 Ctrl+- 放大。",
+            ),
+            ("Release the Shift key.", "松开 SHIFT 键。", "松开 Alt 键。"),
+        ] {
+            let refs = terms(source, "");
+            assert!(
+                acceptable(source, good, &refs),
+                "{source} => {good} {refs:?}"
+            );
+            assert!(!acceptable(source, bad, &refs), "{source} => {bad}");
+            let (text, kept) = mask(source);
+            assert_eq!(unmask(text, &kept), canonical(source));
+        }
+        assert!(values("salt++").is_empty());
+        assert!(terms("Release the night shift.", "").is_empty());
+    }
+    #[test]
+    fn mixed_controls_and_case_sensitive_user_terms() {
+        let mut cfg = Config::default();
+        for (s, t) in [
+            ("状态：Connection failed", "状态：连接失败"),
+            ("操作:  Retry ", "操作:  重试 "),
+            ("EDIT", "编辑"),
+            ("ADD", "添加"),
+            ("Play/Pause", "播放/暂停"),
+            ("Startup apps", "开机启动项"),
+        ] {
+            for lang in [0, 1] {
+                cfg.lang = lang;
+                assert!(foreign(s, lang));
+                assert_eq!(known(s, &cfg).as_deref(), Some(t));
+            }
+        }
+        for s in [
+            "本页有 GPU 信息",
+            "端口：USB",
+            "设备：GPU",
+            "项目：src/test.rs",
+            "最后保存：12:25",
+        ] {
+            assert!(!foreign(s, 1));
+        }
+        cfg.glossary = "US=美国\nus=我们\nRetry=再试\nFEED RATE=进给量".into();
+        assert_eq!(known("us", &cfg).as_deref(), Some("我们"));
+        assert_eq!(known("US", &cfg).as_deref(), Some("美国"));
+        assert_eq!(known("操作：Retry", &cfg).as_deref(), Some("操作：再试"));
+        assert_eq!(terms("Please contact us.", &cfg.glossary)[0].1, "我们");
+        assert_eq!(terms("Adjust feed rate.", &cfg.glossary)[0].1, "进给量");
+        assert_eq!(known("src/test.rs", &cfg).as_deref(), Some("src/test.rs"));
+    }
+    #[test]
+    fn protect_exceptions_and_reversed_stock_meanings() {
+        let s = "Delete all files except the latest backup.";
+        assert!(acceptable(s, "删除除最新备份外的所有文件。", &[]));
+        assert!(!acceptable(s, "删除所有文件，包括最新备份。", &[]));
+        for s in [
+            "This item is no longer out of stock.",
+            "This product isn't out of stock.",
+        ] {
+            let r = terms(s, "out of stock=无库存");
+            assert!(acceptable(s, "该商品已有货。", &r), "{s} {r:?}");
+            assert!(!acceptable(s, "该商品没有货。", &r));
+            assert!(!acceptable(s, "该商品缺货。", &r));
+        }
+        for s in [
+            "This item isn't in stock.",
+            "This item is not in stock.",
+            "This item is not currently in stock.",
+            "This item isn't currently in stock.",
+            "The item is not yet in stock.",
+        ] {
+            let r = terms(s, "IN STOCK=现货");
+            assert!(acceptable(s, "该商品缺货。", &r));
+            assert!(acceptable(s, "该商品目前没有货。", &r));
+            assert!(!acceptable(s, "该商品有现货。", &r));
+            assert!(!acceptable(s, "该商品目前有货。", &r));
+        }
+        assert_eq!(terms("This is in stock.", "IN STOCK=现货")[0].1, "现货");
+        assert!(indexed(r#"[{"id":1,"text":"解锁"},{"id":2,"text":"删除"}]"#, 2).is_empty());
+    }
+    #[test]
+    fn release_as_a_noun_is_not_a_keyboard_action() {
+        let s = "In this release, press the Shift key to continue.";
+        let refs = terms(s, "");
+        assert!(
+            acceptable(s, "在此版本中，按 Shift 键继续。", &refs),
+            "{refs:?}"
+        );
+        assert!(!acceptable(s, "松开 Shift 键继续。", &refs));
+        assert!(terms("Release the Shift key.", "").contains(&("release".into(), "松开".into())));
+        let s = "It isn't currently out of stock.";
+        let refs = terms(s, "");
+        assert!(acceptable(s, "目前有现货。", &refs));
+        assert!(!acceptable(s, "目前没有货。", &refs));
+        assert_eq!(
+            tidy("在休眠三小时后唤醒设备后，屏幕变亮。".into()),
+            "唤醒休眠三小时的设备后，屏幕变亮。"
+        );
+    }
+    #[test]
+    fn stock_negation_and_web_terms_are_not_substring_matches() {
+        for s in [
+            "This item is not in stock.",
+            "This product is no longer in stock.",
+            "This item is out of stock.",
+        ] {
+            let r = terms(s, "");
+            assert!(acceptable(s, "该商品缺货。", &r), "{s} {r:?}");
+            assert!(acceptable(s, "该商品暂无库存。", &r), "{s} {r:?}");
+            assert!(!acceptable(s, "该商品有货。", &r));
+        }
+        let s = "This item is not out of stock.";
+        assert!(acceptable(s, "该商品有货。", &terms(s, "")));
+        assert_eq!(
+            terms("Not in stock", "Not in stock=暂无存货")[0].1,
+            "暂无存货"
+        );
+        assert!(terms("Enter the discount code in the comments.", "")
+            .iter()
+            .all(|(_, t)| t != "注释"));
+        assert!(terms("Add comments to your Python code.", "")
+            .iter()
+            .any(|(_, t)| t == "注释"));
+        assert!(terms("Take a shortcut across the park.", "").is_empty());
+        assert!(terms("Use the keyboard shortcut.", "")
+            .iter()
+            .any(|(_, t)| t == "快捷键"));
+        let cfg = Config::default();
+        assert_eq!(
+            known("Open link in new tab", &cfg).as_deref(),
+            Some("在新标签页中打开链接")
+        );
+        assert_eq!(
+            known("r/Tools · 2 hours ago", &cfg).as_deref(),
+            Some("r/Tools · 2小时前")
+        );
+        assert_eq!(
+            known("@Annie · 1 month ago", &cfg).as_deref(),
+            Some("@Annie · 1个月前")
+        );
+        assert_eq!(post_separator("Use the file from 3 days ago"), None);
+    }
+    #[test]
     fn repo_and_shopping_terms() {
         let row = |t: &str| crate::vision::Line {
             rect: (0, 0, 100, 20),
             text: t.into(),
             height: 20,
             color: 0,
+            cell: None,
             translated: String::new(),
         };
         let lines = [
@@ -1242,6 +2513,254 @@ mod tests {
             assert!(!acceptable(x, x, &[]))
         }
         assert!(acceptable("OpenAI", "OpenAI", &[]));
+    }
+    #[test]
+    fn han_labels_kana_and_latin_letters_respect_language_and_glossary() {
+        let mut cfg = Config::default();
+        for (s, t) in [
+            ("検索", "搜索"),
+            ("確 認", "确认"),
+            ("ﾛｸﾞｲﾝ", "登录"),
+            ("ｷｬﾝｾﾙ", "取消"),
+            ("ＳＡＶＥ", "保存"),
+            ("Sí", "是"),
+        ] {
+            assert!(foreign(s, 0), "{s}");
+            assert_eq!(known(s, &cfg).as_deref(), Some(t));
+        }
+        for s in [
+            "我们来確認下设置",
+            "设置",
+            "本页有 GPU 信息",
+            "® ©",
+            "123.45",
+        ] {
+            assert!(!foreign(s, 0), "{s}");
+        }
+        assert!(!foreign("ﾛｸﾞｲﾝ", 1));
+        assert!(!foreign("검색", 2));
+        cfg.glossary = "検索=查找\nＳＡＶＥ=存储".into();
+        assert_eq!(known("検索", &cfg).as_deref(), Some("查找"));
+        assert_eq!(known("Save", &cfg).as_deref(), Some("存储"));
+        assert_eq!(known("Notify me", &cfg).as_deref(), Some("通知我"));
+        assert_eq!(known("Available now", &cfg).as_deref(), Some("现已可用"));
+    }
+    #[test]
+    fn translated_phrases_do_not_need_a_second_translation() {
+        for (s, t) in [
+            ("Feed rate", "进给速度"),
+            ("Thread pitch", "螺距"),
+            ("Guest checkout", "访客结账"),
+            ("At least 5 mm", "至少 5 mm"),
+            ("OpenAI API", "OpenAI API"),
+            ("24 V DC", "24 V DC"),
+            ("Set feed rate to 12 mm/min", "将进给速度设为12 mm/min"),
+        ] {
+            assert!(acceptable(s, t, &terms(s, "")), "{s}");
+        }
+        for s in ["Retry", "RESET PASSWORD", "Open this document", "ﾛｸﾞｲﾝ"] {
+            assert!(!acceptable(s, s, &[]), "{s}");
+        }
+        let s = "Use the feed rate shown below";
+        assert!(!acceptable(s, "进给速度", &terms(s, "")));
+        let r = terms("Open the relay panel", "Relay=RLY");
+        assert!(acceptable("Open the relay panel", "打开RLY面板", &r));
+        assert!(!acceptable("Open the relay panel", "打开XRLY面板", &r));
+        assert!(terms("Preflight and file", "flight=飞行\nfil=文件").is_empty());
+        assert!(terms("Caféine", "café=咖啡").is_empty());
+        assert_eq!(terms("Set feed rate", "FEED RATE=进给量").len(), 1);
+    }
+    #[test]
+    fn values_distinguish_spacing_from_changed_units_or_shortcuts() {
+        for (s, ok, bad) in [
+            ("Use 12.5 mm", "使用12.5mm", "使用125mm"),
+            ("Connect 24 V", "连接24V", "连接24A"),
+            ("Use 5 mA", "使用5mA", "使用5 MA"),
+            ("Set to 25 ℃", "设为25℃", "设为25"),
+            ("Use 10 bar", "使用10bar", "使用10"),
+            ("Save 25 percent", "节省 25 %", "节省25"),
+            ("Read 40 MB/s", "读取40MB/s", "读取40MB"),
+            ("Run at 5 m/s", "以5m/s运行", "以5m运行"),
+            (
+                "Open report.pdf now",
+                "现在打开report.pdf文件",
+                "现在打开other.pdf文件",
+            ),
+            ("Press F5 to refresh", "按F5刷新", "按H5刷新"),
+            ("Press CTRL + S to save", "按Ctrl+S保存", "按Ctrl+Z保存"),
+            ("Use -.25 mm", "使用-.25mm", "使用.25mm"),
+        ] {
+            assert!(acceptable(s, ok, &terms(s, "")), "{s} -> {ok}");
+            assert!(!acceptable(s, bad, &[]), "{s} -> {bad}");
+        }
+        assert!(!acceptable(
+            "Set minimum to .5 V and maximum to .8 V.",
+            "最小值为.8 V，最大值为.5 V。",
+            &[]
+        ));
+    }
+    #[test]
+    fn negative_instructions_and_strict_thresholds_are_preserved() {
+        for (s, ok, bad) in [
+            (
+                "Do not download free software.",
+                "请勿下载免费软件。",
+                "请下载免费软件。",
+            ),
+            ("Don't change the category.", "别更改类别。", "更改类别。"),
+            ("Don’t stop.", "请不要停止。", "停止。"),
+            ("Never restart the device.", "切勿重启设备。", "重启设备。"),
+            (
+                "Keep pressure below 10 bar.",
+                "压力保持低于10 bar。",
+                "压力保持高于10 bar。",
+            ),
+            ("Orders over $50", "订单金额超过50美元", "订单满50美元"),
+            ("At most 7 business days", "最多7个工作日", "至少7个工作日"),
+        ] {
+            let r = terms(s, "");
+            assert!(acceptable(s, ok, &r), "{s} -> {ok}");
+            assert!(!acceptable(s, bad, &r), "{s} -> {bad}");
+        }
+        assert_eq!(
+            canonical("Cover a quarter point."),
+            "Cover a quarter point."
+        );
+        assert!(acceptable(
+            "Interest rates rose by a quarter point.",
+            "利率升高了0.25个百分点。",
+            &[]
+        ));
+        assert!(!acceptable(
+            "Interest rates rose by a quarter point.",
+            "利率升高了0.25%。",
+            &[]
+        ));
+    }
+    #[test]
+    fn event_triggers_and_contextual_terms_preserve_user_choices() {
+        assert_eq!(
+            event_reminder("Please remind me when my trial expires.").as_deref(),
+            Some("When my trial expires, remind me.")
+        );
+        assert_eq!(event_reminder("Remind me when the store opens?"), None);
+        assert_eq!(event_reminder("Tell me when the store opens."), None);
+        assert_eq!(
+            event_reminder("Remind me when the store opens. Call Bob."),
+            None
+        );
+        for (s, k, v) in [
+            ("Only PDF files can be attached.", "attached", "附加"),
+            ("Leave without sending this draft?", "sending", "发送"),
+            ("다른 기기에서 로그아웃됩니다.", "로그아웃", "退出登录"),
+            ("The display went blank.", "went blank", "没画面了"),
+            ("Hasta tres horas antes de la reserva.", "hasta", "最迟"),
+            ("The worker threads are busy.", "worker threads", "工作线程"),
+        ] {
+            assert!(terms(s, "").contains(&(k.into(), v.into())), "{s}");
+            assert_eq!(terms(s, &format!("{k}=用户译法"))[0].1, "用户译法");
+        }
+        for s in [
+            "I am attached to this town.",
+            "The page went blank.",
+            "On the bank website",
+            "Hasta mañana.",
+        ] {
+            assert!(terms(s, "").is_empty(), "{s}");
+        }
+    }
+    #[test]
+    fn short_controls_use_nearby_labels_and_glossary_takes_priority() {
+        let row = |y, t: &str| crate::vision::Line {
+            rect: (0, y, 140, 20),
+            height: 20,
+            text: t.into(),
+            translated: String::new(),
+            color: 0,
+            cell: None,
+        };
+        for (label, hint, expected) in [
+            ("Input volume", "Microphone", "输入音量"),
+            ("Apply profile", "Printer", "应用配置"),
+            ("Block", "Allow", "阻止"),
+            ("Chart", "Sailing", "海图"),
+        ] {
+            let mut cfg = Config::default();
+            let pair = [row(0, label), row(52, hint)];
+            assert_eq!(contextual(&pair, 0, &cfg), Some(expected));
+            assert_eq!(contextual(&pair[..1], 0, &cfg), None);
+            assert_eq!(contextual(&[row(0, label), row(900, hint)], 0, &cfg), None);
+            cfg.glossary = format!("{label}=自定义");
+            assert_eq!(contextual(&pair, 0, &cfg), None);
+            assert_eq!(known(label, &cfg).as_deref(), Some("自定义"));
+        }
+        let cfg = Config::default();
+        assert_eq!(known("Step 3 of 10", &cfg).as_deref(), Some("步骤 3/10"));
+        assert_eq!(
+            known("Capacity 6 of 18", &cfg).as_deref(),
+            Some("容量 6/18")
+        );
+        assert!(known("Step 3 of 10 failed", &cfg).is_none());
+    }
+    #[test]
+    fn nearby_words_limit_polysemous_english_terms() {
+        assert_eq!(
+            local_input("She sat on the bank and read."),
+            "She sat on the riverbank and read."
+        );
+        for text in [
+            "They sat on the bank's board.",
+            "We stood on the bank of snow.",
+            "I sat on the bank steps.",
+            "Open the bank website.",
+        ] {
+            assert_eq!(local_input(text), text);
+        }
+        for (sentence, term, zh) in [
+            ("Save my draft offline.", "draft", "草稿"),
+            ("Export this report.", "export", "导出"),
+            ("The screen went black.", "went black", "黑屏"),
+            ("Release the Shift key.", "release", "松开"),
+        ] {
+            assert!(terms(sentence, "").contains(&(term.into(), zh.into())));
+            assert_eq!(
+                terms(sentence, &format!("{term}=用户术语"))[0].1,
+                "用户术语"
+            );
+        }
+        for text in [
+            "A cold draft came in.",
+            "Export sales data fell.",
+            "Her mood went black.",
+            "We will release the product.",
+        ] {
+            assert!(terms(text, "").is_empty(), "{text}");
+        }
+    }
+    #[test]
+    fn literal_placeholders_and_retry_indices_are_never_confused() {
+        let (s, parts) = mask("Use ZX1XZ and 12 mm.");
+        assert!(parts.is_empty());
+        assert_eq!(s, "Use ZX1XZ and 12 mm.");
+        assert!(!acceptable(
+            "Please enter 2 items.",
+            "请输入 ZX2XZ 项。",
+            &[]
+        ));
+        assert!(!acceptable("Use ZX1XZ now", "现在使用1", &[]));
+        assert!(!acceptable("Hello {{name}}", "你好，{name}", &[]));
+        assert!(!acceptable("Hello %1$s", "你好，1", &[]));
+        let (_, items) = mask("Connect 24 V and 5 V");
+        assert_eq!(unmask("ZX2XZ 和 ZX1XZ".into(), &items), "5 V 和 24 V");
+        for raw in [
+            "ZX1XZ 和 ZX1XZ",
+            "ZX0XZ 和 ZX1XZ",
+            "ZX1XZ 和 ZX3XZ",
+            "ZX1XZ",
+            "",
+        ] {
+            assert!(unmask(raw.into(), &items).is_empty(), "{raw}");
+        }
     }
     #[test]
     fn limits() {
@@ -1342,6 +2861,107 @@ mod tests {
             "Lieferung frühestens am 12. Mai.",
             "最迟在5月12日交付。",
             &[]
+        ));
+    }
+    #[test]
+    fn slash_phrases_foreign_scripts_and_unmask_tolerance() {
+        for phrase in [
+            "and/or",
+            "Read/Write",
+            "Input/Output",
+            "Client/Server",
+            "Yes/No",
+        ] {
+            assert!(!verbatim(phrase), "{phrase}");
+        }
+        for path in ["src/main.rs", "rust-lang/rust", "docs/guide/intro", "a/b"] {
+            assert!(verbatim(path), "{path}");
+        }
+        assert!(foreign("設定", 2));
+        assert!(foreign("検索", 2));
+        assert!(!foreign("请在设置中开启远程显示功能。", 2));
+        assert!(!foreign("这是中文测试内容", 2));
+        assert!(foreign("Привет мир", 0));
+        assert!(foreign("Καλημέρα", 0));
+        assert!(!foreign("公式中的 αβ 参数", 0));
+        assert_eq!(
+            unmask(
+                "请等待 zx 1 xz 和 ZX2XZ。".into(),
+                &["5 mm".into(), "10 mm".into()]
+            ),
+            "请等待 5 mm 和 10 mm。"
+        );
+    }
+    #[test]
+    fn general_chat_mode_applies_date_and_business_day_postprocess() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let cfg = Config {
+            mode: 1,
+            url: format!("http://{}/v1", listener.local_addr().unwrap()),
+            model: "chat-test".into(),
+            ..Config::default()
+        };
+        let reply =
+            r#"[{"id":0,"text":"你可以在2027年7月31日之前使用该服务，退款需要工作日 7 内处理。"}]"#;
+        let job = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&sock);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let mut n = 0;
+            loop {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                    n = v.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; n];
+            reader.read_exact(&mut body).unwrap();
+            let resp = json!({"choices":[{"message":{"content":reply}}]}).to_string();
+            write!(
+                sock,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp.len(),
+                resp
+            )
+            .unwrap();
+        });
+        let source =
+            "You may use the service through July 31, 2027, with refunds in 7 business days."
+                .to_owned();
+        let out = batch(&Server::remote(&cfg).unwrap(), &cfg, &[source.clone()]).unwrap();
+        job.join().unwrap();
+        let translated = &out[&source];
+        assert!(
+            translated.contains("2027年7月31日（含当天）"),
+            "{translated}"
+        );
+        assert!(translated.contains("7个工作日内"), "{translated}");
+    }
+    #[test]
+    fn grouped_thousands_and_stock_synonyms_are_accepted() {
+        assert_eq!(values("1,000,000 items"), values("1000000 items"));
+        assert!(acceptable(
+            "Total price is $1,250.",
+            "总价为1250美元。",
+            &[]
+        ));
+        let refs = vec![("out of stock".into(), "缺货".into())];
+        assert!(acceptable(
+            "This item is out of stock.",
+            "该商品已售罄。",
+            &refs
+        ));
+        assert!(!acceptable(
+            "This item is out of stock.",
+            "该商品有货。",
+            &refs
         ));
     }
 }

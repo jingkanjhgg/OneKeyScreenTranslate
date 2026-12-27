@@ -8,6 +8,38 @@ use std::{
 };
 use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, System::LibraryLoader::*};
 pub type Area = (i32, i32, i32, i32);
+mod controls;
+mod subtitles;
+mod time_rows;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cell {
+    pub ink: u32,
+    pub log: Option<LogBand>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LogBand {
+    pub top: i32,
+    pub step: i32,
+    pub count: i32,
+    pub left: i32,
+    pub right: i32,
+}
+impl LogBand {
+    // At 150% scale an observed 49.5 px pitch can round either way.
+    // Compare both ends of the grid so a real layout change still wins.
+    fn compatible(self, other: Self) -> bool {
+        self.count == other.count
+            && (self.left - other.left).abs() <= 3
+            && (self.right - other.right).abs() <= 3
+            && (self.step - other.step).abs() <= 1
+            && (self.top - other.top).abs() <= self.step / 6
+            && (self.top - other.top + (self.step - other.step) * (self.count - 1)).abs()
+                <= self.step / 6
+    }
+    pub fn guard(self, y: i32) -> Area {
+        (self.left, y - 1, self.right - self.left, self.step)
+    }
+}
 #[derive(Clone)]
 pub struct Frame {
     pub area: Area,
@@ -18,8 +50,142 @@ pub struct Line {
     pub rect: Area,
     pub text: String,
     pub translated: String,
+    // Terminal cells have a measured foreground and hard bounds.
+    pub cell: Option<Cell>,
     pub color: u32,
     pub height: i32,
+}
+
+// At fractional desktop scale the same glyphs can alternate between two
+// different rasters on successive rows. Keep only previously translated
+// variants. Compare every byte, including the blank space after the text.
+#[derive(Default)]
+pub struct LogHistory {
+    grid: Option<(Area, LogBand)>,
+    rows: std::collections::VecDeque<(Line, Vec<u8>)>,
+}
+impl LogHistory {
+    // Ignore vertical padding only if it is completely solid. Retain a
+    // background pixel so a changed background also invalidates a match.
+    fn pattern(f: &Frame, band: LogBand, y: i32) -> Option<Vec<u8>> {
+        let (x, top, w, h) = band.guard(y);
+        let stride = f.area.2;
+        if x < 0
+            || top < 0
+            || w <= 0
+            || h <= 0
+            || x + w > stride
+            || top + h > f.area.3
+            || w * h > 256_000
+        {
+            return None;
+        }
+        let row = |j: i32| {
+            let start = ((j * stride + x) * 4) as usize;
+            &f.data[start..start + (4 * w) as usize]
+        };
+        let bg = &row(top)[..4];
+        let solid = |j: &i32| row(*j).chunks_exact(4).all(|p| p == bg);
+        let first = (top..top + h).find(|j| !solid(j))?;
+        let last = (first..top + h).rfind(|j| !solid(j))?;
+        let mut bytes = Vec::with_capacity((4 + 4 * w * (last - first + 1)) as usize);
+        bytes.extend_from_slice(bg);
+        for j in first..=last {
+            bytes.extend_from_slice(row(j));
+        }
+        Some(bytes)
+    }
+
+    pub fn remember(&mut self, f: &Frame, lines: &[Line]) {
+        for l in lines {
+            let Some(b) = l.cell.and_then(|c| c.log) else {
+                continue;
+            };
+            if l.translated.is_empty() {
+                continue;
+            }
+            let mut row = l.clone();
+            let b = match self.grid {
+                Some((a, old)) if a == f.area && old.compatible(b) => {
+                    let slot = (l.rect.1 - b.top).div_euclid(b.step);
+                    if !(0..old.count).contains(&slot)
+                        || l.rect.0 < old.left
+                        || l.rect.0 + l.rect.2 > old.right
+                    {
+                        continue;
+                    }
+                    row.rect.1 = old.top + slot * old.step;
+                    row.rect.3 = old.step - 2;
+                    row.cell.as_mut().unwrap().log = Some(old);
+                    old
+                }
+                _ => {
+                    self.grid = Some((f.area, b));
+                    self.rows.clear();
+                    b
+                }
+            };
+            let Some(p) = Self::pattern(f, b, row.rect.1) else {
+                continue;
+            };
+            if let Some(i) = self.rows.iter().position(|(_, bytes)| *bytes == p) {
+                let (prior, _) = self.rows.remove(i).unwrap();
+                if prior.translated != row.translated {
+                    // Matching pixels alone cannot choose between two meanings.
+                    row.translated.clear();
+                }
+            }
+            // Upper bound on retained pixel buffers, even on wide displays.
+            let mut bytes = self
+                .rows
+                .iter()
+                .map(|(_, pixels)| pixels.capacity())
+                .sum::<usize>()
+                + p.capacity();
+            while self.rows.len() >= 96 || bytes > 8 * 1024 * 1024 {
+                let Some((_, pixels)) = self.rows.pop_front() else {
+                    break;
+                };
+                bytes -= pixels.capacity();
+            }
+            self.rows.push_back((row, p));
+        }
+    }
+
+    pub fn fill(&self, f: &Frame, out: &mut Vec<Line>) {
+        let Some((area, b)) = self.grid else { return };
+        if area != f.area || self.rows.is_empty() || !out.iter().any(|l| l.cell.is_some()) {
+            return;
+        }
+        for i in 0..b.count {
+            let y = b.top + i * b.step;
+            let guard = b.guard(y);
+            if out.iter().any(|l| {
+                // A neighbouring row can overlap the guard by a few pixels
+                // when its measured pitch rounded the opposite way.
+                if let Some(other) = l.cell.and_then(|c| c.log).filter(|v| b.compatible(*v)) {
+                    (l.rect.1 - other.top) / other.step == i
+                } else {
+                    overlap(l.rect, guard) > 0
+                }
+            }) {
+                continue;
+            }
+            let Some(p) = Self::pattern(f, b, y) else {
+                continue;
+            };
+            if let Some((matched, _)) = self
+                .rows
+                .iter()
+                .rev()
+                .find(|(line, bytes)| !line.translated.is_empty() && *bytes == p)
+            {
+                let mut row = matched.clone();
+                row.rect.1 = y;
+                out.push(row);
+            }
+        }
+    }
 }
 // Clip in frame coordinates. A control may straddle two windows or monitors.
 pub fn mask_controls(pixels: &mut [u8], area: Area, bar: Area) {
@@ -34,7 +200,19 @@ pub fn mask_controls(pixels: &mut [u8], area: Area, bar: Area) {
         pixels[(row * w + left) as usize * 4..(row * w + right) as usize * 4].fill(255);
     }
 }
+fn same_pixels(a: &[u8], b: &[u8]) -> bool {
+    // The fourth byte is padding in a GDI capture. DXGI can supply a
+    // different alpha byte for the same visible pixel.
+    a == b
+        || (a.len() == b.len()
+            && a.chunks_exact(4)
+                .zip(b.chunks_exact(4))
+                .all(|(p, q)| p[..3] == q[..3]))
+}
 impl Frame {
+    pub fn same_image(&self, b: &Frame) -> bool {
+        self.area == b.area && same_pixels(&self.data, &b.data)
+    }
     // The DIB is valid only until DeleteObject. Compare it in place before
     // allocating another full 4K frame, including pixels outside OCR regions.
     fn from_dib(area: Area, bytes: &[u8], previous: Option<&Arc<Self>>) -> Arc<Self> {
@@ -106,7 +284,27 @@ impl Frame {
     pub fn same(&self, b: &Frame, r: Area) -> bool {
         self.same_at(b, r, 0)
     }
-    fn same_at(&self, b: &Frame, r: Area, dy: i32) -> bool {
+    fn validation_rect(&self, line: &Line) -> Area {
+        let Some(cell) = line.cell else {
+            return line.rect;
+        };
+        let (x, y, w, h) = line.rect;
+        if let Some(b) = cell.log {
+            return b.guard(y);
+        }
+        let left = (x - 2).max(0);
+        let top = (y - 1).max(0);
+        (
+            left,
+            top,
+            (x + w + 2).min(self.area.2) - left,
+            (y + h + 1).min(self.area.3) - top,
+        )
+    }
+    pub fn matches_line(&self, next: &Frame, line: &Line) -> bool {
+        self.same(next, self.validation_rect(line))
+    }
+    pub(crate) fn same_at(&self, b: &Frame, r: Area, dy: i32) -> bool {
         if self.area != b.area {
             return false;
         }
@@ -127,8 +325,52 @@ impl Frame {
             let i = ((t * fw + x) * 4) as usize;
             let j = i + (w * 4) as usize;
             let dest = ((t + dy) * fw + x) as usize * 4;
-            self.data[i..j] == b.data[dest..dest + (j - i)]
+            same_pixels(&self.data[i..j], &b.data[dest..dest + (j - i)])
         })
+    }
+    // A log may scroll inside a fixed dashboard. A frame-wide scroll hint
+    // cannot locate repeated messages, especially when the OCR reply is late.
+    // Match the complete text column, including blank space after the message.
+    pub fn project_logs(&self, next: &Frame, lines: &[Line], out: &mut Vec<Line>) {
+        if self.area != next.area {
+            return;
+        }
+        let mut occupied = std::collections::HashSet::new();
+        // Prefer a verified translation in its original slot before searching
+        // for copies. Identical glyphs can have different contextual meanings.
+        for line in lines {
+            let Some(b) = line.cell.and_then(|c| c.log) else {
+                continue;
+            };
+            if self.matches_line(next, line) && occupied.insert((b.left, line.rect.1)) {
+                out.push(line.clone());
+            }
+        }
+        let mut moved = std::collections::BTreeMap::new();
+        for line in lines {
+            let Some(b) = line.cell.and_then(|c| c.log) else {
+                continue;
+            };
+            let source = b.guard(line.rect.1);
+            for i in 0..b.count {
+                let y = b.top + i * b.step;
+                let key = (b.left, y);
+                if occupied.contains(&key) || !self.same_at(next, source, y - line.rect.1) {
+                    continue;
+                }
+                let chosen = moved.entry(key).or_insert(Some(line));
+                if chosen.is_some_and(|p| p.translated != line.translated) {
+                    *chosen = None;
+                }
+            }
+        }
+        for ((_, y), line) in moved {
+            if let Some(line) = line {
+                let mut placed = line.clone();
+                placed.rect.1 = y;
+                out.push(placed);
+            }
+        }
     }
     pub fn track(&self, next: &Frame, boxes: &mut Vec<Line>) {
         self.track_hint(next, boxes, 0)
@@ -138,22 +380,29 @@ impl Frame {
             boxes.clear();
             return;
         }
+        let mut logs = vec![];
+        self.project_logs(next, boxes, &mut logs);
         let mut shift = None;
         boxes.retain_mut(|b| {
-            if self.same(next, b.rect) {
+            if b.cell.is_some_and(|c| c.log.is_some()) {
+                return false;
+            }
+            let guard = self.validation_rect(b);
+            if self.same(next, guard) {
                 return true;
             }
-            if hint != 0 && self.same_at(next, b.rect, hint) {
+            if hint != 0 && self.same_at(next, guard, hint) {
                 b.rect.1 += hint;
                 return true;
             }
             let dy = *shift.get_or_insert_with(|| scroll_offset(next, self));
-            if dy == 0 || !self.same_at(next, b.rect, dy) {
+            if dy == 0 || !self.same_at(next, guard, dy) {
                 return false;
             }
             b.rect.1 += dy;
             true
         });
+        boxes.extend(logs);
         // A fixed toolbar and a scrolled paragraph must never share the same pixels.
         let mut keep = Vec::with_capacity(boxes.len());
         for b in boxes.drain(..) {
@@ -169,21 +418,152 @@ impl Frame {
     pub fn color(&self, r: Area) -> u32 {
         let (x, y, w, h) = r;
         let (_, _, fw, fh) = self.area;
-        let mut samples = vec![];
-        for cx in (x..x + w).step_by((w / 32).max(1) as usize) {
+        let mut samples = [(0u32, 0u32); 256];
+        let mut len = 0usize;
+        let step = ((w + 31) / 32).max(1) as usize;
+        for cx in (x..x + w).step_by(step) {
             for cy in [y - 1, y + h, y, y + h - 1] {
+                if len >= samples.len() {
+                    break;
+                }
                 let i = 4 * (cy.clamp(0, fh - 1) * fw + cx.clamp(0, fw - 1)) as usize;
                 let b = self.data[i] as u32;
                 let g = self.data[i + 1] as u32;
                 let red = self.data[i + 2] as u32;
-                samples.push((g * 6 + red * 3 + b, red | (g << 8) | (b << 16)));
+                samples[len] = (g * 6 + red * 3 + b, red | (g << 8) | (b << 16));
+                len += 1;
             }
         }
-        samples.sort_unstable();
-        samples
-            .get(samples.len() / 2)
-            .map(|t| t.1)
-            .unwrap_or(0xffffff)
+        if len == 0 {
+            return 0xffffff;
+        }
+        samples[..len].sort_unstable();
+        samples[len / 2].1
+    }
+    // Tight bounds for a short label or a fragmented row on a uniform panel.
+    fn ink_bounds(&self, (x, y, w, h): Area) -> Option<Area> {
+        if x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > self.area.2 || y + h > self.area.3 {
+            return None;
+        }
+        let bg = self.color((x, y, w, h)).to_le_bytes();
+        let (mut left, mut top, mut right, mut bottom) = (x + w, y + h, x, y);
+        for row in y..y + h {
+            for col in x..x + w {
+                let i = ((row * self.area.2 + col) * 4) as usize;
+                if (0..3).any(|c| self.data[i + 2 - c].abs_diff(bg[c]) > 42) {
+                    left = left.min(col);
+                    top = top.min(row);
+                    right = right.max(col + 1);
+                    bottom = bottom.max(row + 1);
+                }
+            }
+        }
+        (right > left && bottom > top).then_some((left, top, right - left, bottom - top))
+    }
+    // In multilingual mode one Hangul word may be split at each syllable.
+    // Only remove breaks on a uniform single line if every visible wide gap
+    // agrees with a break already reported by OCR.
+    fn hangul_spacing(&self, line: &mut Line) {
+        let (x, y, w, h) = line.rect;
+        let text = line.text.trim_end_matches(['.', '!', '?']);
+        if !(12..=56).contains(&h)
+            || w > 1600
+            || x < 0
+            || y < 0
+            || x + w > self.area.2
+            || y + h > self.area.3
+            || !text.chars().all(|c| matches!(c, '가'..='힣' | ' '))
+            || text
+                .split_whitespace()
+                .filter(|s| s.chars().count() == 1)
+                .nth(1)
+                .is_none()
+        {
+            return;
+        }
+        let chars: Vec<_> = text.chars().filter(|c| *c != ' ').collect();
+        let count = chars.len() as i32;
+        let bg = self.color(line.rect).to_le_bytes();
+        let mut gaps = Vec::new();
+        let mut blank = 0;
+        for col in x..x + w {
+            let ink = (y..y + h).any(|row| {
+                let i = ((row * self.area.2 + col) * 4) as usize;
+                (0..3).any(|c| self.data[i + 2 - c].abs_diff(bg[c]) >= 42)
+            });
+            if ink {
+                if blank * 5 >= h * 2 && col - blank > x {
+                    gaps.push(col - x - blank / 2);
+                }
+                blank = 0;
+            } else {
+                blank += 1;
+            }
+        }
+        let spaces = text.matches(' ').count();
+        if gaps.is_empty() || gaps.len() >= spaces {
+            return;
+        }
+        let space = h / 3;
+        let width = w
+            - (gaps.len() as i32) * space
+            - if text.len() < line.text.len() {
+                h / 4
+            } else {
+                0
+            };
+        if count < 3 || width * 4 < count * h * 3 || width * 4 > count * h * 5 {
+            return;
+        }
+        let mut splits = Vec::new();
+        let mut n = 0;
+        for word in text.split_whitespace() {
+            n += word.chars().count() as i32;
+            splits.push(n);
+        }
+        let mut result = String::new();
+        let mut start = 0;
+        for (i, gap) in gaps.into_iter().enumerate() {
+            let at = (gap - space / 2 - i as i32 * space) * count;
+            let end = (at + width / 2) / width;
+            if end <= start
+                || end >= count
+                || !splits.contains(&end)
+                || (at - end * width).abs() * 3 > width
+            {
+                return;
+            }
+            result.extend(&chars[start as usize..end as usize]);
+            result.push(' ');
+            start = end;
+        }
+        result.extend(&chars[start as usize..]);
+        result.push_str(&line.text[text.len()..]);
+        line.text = result;
+    }
+    // Check only the narrow strip beyond the OCR box. A tiny mark at
+    // baseline height is a reason to read again, never to insert a period.
+    fn period_candidate(&self, r: Area, text: &str) -> Option<Area> {
+        let (x, y, w, h) = r;
+        if !(10..=24).contains(&h)
+            || w > 1200
+            || !text.ends_with(|c: char| c.is_ascii_alphabetic())
+            || text.split_whitespace().nth(3).is_none()
+        {
+            return None;
+        }
+        let extra = h / 3;
+        let (col, row, width, height) = self.ink_bounds((x + w, y, extra, h))?;
+        if col <= x + w
+            || row < y + h / 2
+            || row + height >= y + h
+            || width > (h / 5).max(2)
+            || height > (h / 5).max(2)
+            || width * height < 2
+        {
+            return None;
+        }
+        Some((x, y, w + extra, h))
     }
     pub fn signature(&self) -> Vec<u32> {
         self.update_signature(&[], &[])
@@ -252,7 +632,75 @@ ffi! {
  TessBaseAPIClear(Ptr)->();
  TessBaseAPIDelete(Ptr)->();
 }
+impl Native {
+    // Work on a copy so gathering word bounds never advances the line iterator.
+    // Tesseract edges here are left, top, right, bottom in OCR raster pixels.
+    unsafe fn words(&self, line: Ptr) -> Vec<(String, Area)> {
+        let cursor = (self.TessResultIteratorCopy)(line);
+        let mut words = Vec::new();
+        if cursor.is_null() {
+            return words;
+        }
+        loop {
+            let page = (self.TessResultIteratorGetPageIterator)(cursor);
+            let last = (self.TessPageIteratorIsAtFinalElement)(page, 2, 3) != 0;
+            let raw = (self.TessResultIteratorGetUTF8Text)(cursor, 3);
+            let (mut x, mut y, mut r, mut b) = (0, 0, 0, 0);
+            let mut text = String::new();
+            if !raw.is_null() {
+                if (self.TessPageIteratorBoundingBox)(page, 3, &mut x, &mut y, &mut r, &mut b) != 0
+                {
+                    text = CStr::from_ptr(raw).to_string_lossy().trim().to_owned();
+                }
+                (self.TessDeleteText)(raw);
+            }
+            words.push((text, (x, y, r, b)));
+            if last || (self.TessResultIteratorNext)(cursor, 3) == 0 {
+                break;
+            }
+        }
+        (self.TessResultIteratorDelete)(cursor);
+        words
+    }
+}
+fn separate_buttons(words: &[(String, Area)]) -> bool {
+    static CFG: std::sync::LazyLock<crate::config::Config> =
+        std::sync::LazyLock::new(Default::default);
+    (2..=10).contains(&words.len())
+        && words.windows(2).all(|w| {
+            let (_, y, r, b) = w[0].1;
+            let (x, v, _, d) = w[1].1;
+            x - r >= (b - y).max(d - v) && (v - y).abs() <= (d - v).max(b - y) / 2
+        })
+        && words.iter().all(|(t, _)| {
+            t.chars().all(|c| c.is_ascii_alphabetic())
+                && translate::known(t, &CFG).is_some_and(|z| translate::chinese(&z))
+        })
+}
+fn mixed_words(words: Vec<(String, Area)>, mut add: impl FnMut(String, Area)) {
+    let mut run = String::new();
+    let mut rect = (0, 0, 0, 0);
+    for (token, bounds) in words.into_iter().chain([(String::new(), (0, 0, 0, 0))]) {
+        if token.is_empty() || translate::chinese(&token) {
+            if translate::foreign(&run, 0) && mixed_phrase(&run) {
+                add(std::mem::take(&mut run), rect);
+            } else {
+                run.clear();
+            }
+            continue;
+        }
+        let (a, b, c, d) = bounds;
+        if run.is_empty() {
+            rect = bounds;
+        } else {
+            rect = (rect.0.min(a), rect.1.min(b), rect.2.max(c), rect.3.max(d));
+            run.push(' ');
+        }
+        run.push_str(&token);
+    }
+}
 pub struct Reader {
+    last_logs: Vec<Line>,
     backup: Option<crate::paddle::Paddle>,
     backup_path: Option<std::path::PathBuf>,
     lib: Native,
@@ -346,7 +794,16 @@ fn restore_stable(old: &Frame, frame: &Frame, previous: &[Line], fresh: &mut Vec
             }
             covered += cross;
         }
-        n < 2 && covered * 5 < area_of(b.rect) * 4
+        n < 2
+            && (covered * 5 < area_of(b.rect) * 4
+                || (n == 1
+                    && covered < area_of(b.rect)
+                    && !old.same(frame, b.rect)
+                    && restored.iter().any(|p| {
+                        overlap(p.rect, b.rect) * 5 > area_of(p.rect) * 3
+                            && (b.rect.0 + 5 < p.rect.0
+                                || b.rect.0 + b.rect.2 > p.rect.0 + p.rect.2 + 5)
+                    })))
     });
     for b in restored {
         if !fresh
@@ -374,7 +831,17 @@ fn carry(frame: &Frame, old: &Frame, lines: &[Line]) -> Option<(Vec<Line>, Vec<(
         }
         let a = y as usize * stride;
         let b = from as usize * stride;
-        same[y as usize] = frame.data[a..a + stride - exclude] == old.data[b..b + stride - exclude];
+        let body = stride - exclude;
+        same[y as usize] = same_pixels(&frame.data[a..a + body], &old.data[b..b + body])
+            && (exclude == 0
+                || same_pixels(
+                    &frame.data[a + body..a + stride],
+                    &old.data[b + body..b + stride],
+                )
+                || same_pixels(
+                    &frame.data[a + body..a + stride],
+                    &old.data[a + body..a + stride],
+                ));
     }
     if offset == 0 && same.iter().all(|x| *x) {
         return Some((lines.to_vec(), vec![]));
@@ -407,10 +874,18 @@ fn carry(frame: &Frame, old: &Frame, lines: &[Line]) -> Option<(Vec<Line>, Vec<(
             }
         }
     }
-    if bands.len() > 3
-        || bands.windows(2).any(|pair| pair[0].1 >= pair[1].0)
-        || bands.iter().map(|(a, b)| b - a).sum::<i32>() * 2 >= h
-    {
+    // Expanding a changed band to enclose entire glyphs can make it touch
+    // the next band. Read their union once instead of rescanning the page.
+    let mut merged: Vec<(i32, i32)> = Vec::with_capacity(bands.len());
+    for (a, b) in bands {
+        if let Some(p) = merged.last_mut().filter(|p| p.1 >= a) {
+            p.1 = p.1.max(b);
+        } else {
+            merged.push((a, b));
+        }
+    }
+    let bands = merged;
+    if bands.len() > 3 || bands.iter().map(|(a, b)| b - a).sum::<i32>() * 2 >= h {
         return None;
     }
     for l in lines {
@@ -427,8 +902,40 @@ fn carry(frame: &Frame, old: &Frame, lines: &[Line]) -> Option<(Vec<Line>, Vec<(
     }
     Some((keep, bands))
 }
+// A narrow selection or a changed strip can span an entire 4K display.
+// Keep its small glyphs even when the display as a whole needs downsampling.
+fn ocr_scale(w: i32, h: i32) -> (i32, i32) {
+    let pixels = i64::from(w) * i64::from(h);
+    if pixels <= 1_000_000 || (w.max(h) <= 2560 && pixels <= 4_400_000) {
+        (3, 2)
+    } else if w >= 3200 && h >= 120 && pixels > 2_000_000 {
+        (2, 3)
+    } else {
+        (1, 1)
+    }
+}
+
+// Tesseract returns exclusive right and bottom edges. Round outwards so a
+// fractional edge does not leave a stroke outside the translated rectangle.
+fn ocr_rect((a, b, c, d): Area, w: i32, h: i32, (num, den): (i32, i32)) -> Area {
+    let x = (a * den / num).max(0);
+    let y = (b * den / num).max(0);
+    let width = ((c * den + num - 1) / num).min(w) - x;
+    let height = ((d * den + num - 1) / num).min(h) - y;
+    (x, y, width, height)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Focus {
+    Row,
+    Native,
+    Detail,
+    Handle,
+    Wide,
+    Hangul,
+}
 // Three repeating Catmull-Rom phases for a 3:2 pixel-center resize.
-fn enlarge(input: &[u8], width: usize, height: usize) -> Vec<u8> {
+fn enlarge(input: &[u8], width: usize, height: usize, horizontal_only: bool) -> Vec<u8> {
     fn blend(i: usize, n: usize) -> ([usize; 4], [i32; 4]) {
         let phase = i % 3;
         let base = (i / 3 * 2) as isize + phase as isize - 1;
@@ -440,7 +947,6 @@ fn enlarge(input: &[u8], width: usize, height: usize) -> Vec<u8> {
     let h = height * 3 / 2;
     let xs: Vec<_> = (0..w).map(|x| blend(x, width)).collect();
     let mut tmp = vec![0; w * height];
-    let mut out = vec![0; w * h];
     for (src, dst) in input.chunks_exact(width).zip(tmp.chunks_exact_mut(w)) {
         for (&(a, b), v) in xs.iter().zip(dst.iter_mut()) {
             *v = ((src[a[0]] as i32 * b[0]
@@ -452,6 +958,10 @@ fn enlarge(input: &[u8], width: usize, height: usize) -> Vec<u8> {
                 .clamp(0, 255) as u8;
         }
     }
+    if horizontal_only {
+        return tmp;
+    }
+    let mut out = vec![0; w * h];
     for (y, dst) in out.chunks_exact_mut(w).enumerate() {
         let (a, b) = blend(y, height);
         let rows = a.map(|i| &tmp[i * w..(i + 1) * w]);
@@ -472,6 +982,22 @@ impl Drop for Reader {
         unsafe { (self.lib.TessBaseAPIDelete)(self.api) }
     }
 }
+fn recognition_model(lang: usize, available: impl Fn(&str) -> bool) -> &'static str {
+    // On mixed desktops the Latin script model reads English controls and
+    // the other scripts help reject icons and surrounding Chinese text.
+    // Translation still follows the selected language via foreign().
+    const DESKTOP: &str = "Latin+jpn+kor+chi_sim";
+    match lang {
+        0 => DESKTOP,
+        1 if DESKTOP.split('+').all(available) => DESKTOP,
+        1 => "eng",
+        2 => "jpn",
+        3 => "kor",
+        4 => "deu",
+        5 => "fra",
+        _ => "spa",
+    }
+}
 impl Reader {
     pub fn new(root: &Path, lang: usize) -> Result<Self> {
         unsafe {
@@ -481,6 +1007,7 @@ impl Reader {
                 return Err("无法创建识字服务。".into());
             }
             let reader = Self {
+                last_logs: vec![],
                 backup: None,
                 backup_path: Some(root.join("paddle")),
                 lib,
@@ -488,17 +1015,11 @@ impl Reader {
                 lang,
                 previous: None,
             };
-            let model = CString::new(
-                [
-                    "Latin+jpn+kor+chi_sim",
-                    "eng",
-                    "jpn",
-                    "kor",
-                    "deu",
-                    "fra",
-                    "spa",
-                ][lang],
-            )
+            let model = CString::new(recognition_model(lang, |name| {
+                root.join("tessdata")
+                    .join(format!("{name}.traineddata"))
+                    .is_file()
+            }))
             .unwrap();
             // The application sets its working directory once at startup. This also handles non-ASCII install paths.
             let dir = CString::new("tessdata").unwrap();
@@ -551,25 +1072,65 @@ impl Reader {
                 restore_stable(old, &f, prior, &mut lines);
             }
         }
-        self.previous = Some((f, lines.clone()));
-        Ok(paragraphs(lines))
+        let mut result = self.finish(&f, lines.clone());
+        if let Some((old, _)) = &self.previous {
+            let mut verified = vec![];
+            old.project_logs(&f, &self.last_logs, &mut verified);
+            for line in &mut result {
+                let Some(b) = line.cell.and_then(|c| c.log) else {
+                    continue;
+                };
+                // The old glyphs and the space following them must be identical.
+                // Small OCR box jitter is allowed only after the pixel proof.
+                if let Some(prev) = verified.iter().find(|p| {
+                    (p.rect.1 - line.rect.1).abs() <= 2
+                        && (p.rect.0 - line.rect.0).abs() <= 3
+                        && (p.rect.2 - line.rect.2).abs() <= b.step / 2
+                }) {
+                    line.text.clone_from(&prev.text);
+                    line.translated.clone_from(&prev.translated);
+                    // Re-reading identical glyphs may move the left edge by
+                    // a pixel. Keep the proven box only in the same grid.
+                    if prev.cell.and_then(|c| c.log) == Some(b) && prev.rect.1 == line.rect.1 {
+                        line.rect = prev.rect;
+                    }
+                }
+            }
+        }
+        self.last_logs = result
+            .iter()
+            .filter(|l| l.cell.is_some_and(|c| c.log.is_some()))
+            .cloned()
+            .collect();
+        self.previous = Some((f, lines));
+        Ok(result)
     }
     pub fn forget_frame(&mut self) {
+        self.last_logs.clear();
         self.previous = None;
     }
     pub fn read(&mut self, frame: &Frame) -> Result<Vec<Line>> {
-        self.read_raw(frame).map(paragraphs)
+        let lines = self.read_raw(frame)?;
+        Ok(self.finish(frame, lines))
+    }
+    fn finish(&mut self, frame: &Frame, mut lines: Vec<Line>) -> Vec<Line> {
+        let mut fixed = if self.lang <= 1 {
+            crate::terminal::extract(frame, &mut lines, |r| self.focus_row(frame, r))
+        } else {
+            vec![]
+        };
+        let mut result = paragraphs(lines);
+        if !fixed.is_empty() {
+            result.append(&mut fixed);
+            result.sort_by_key(|l| (l.rect.1, l.rect.0));
+        }
+        result
     }
     pub fn read_raw(&mut self, frame: &Frame) -> Result<Vec<Line>> {
         let (_, _, w, h) = frame.area;
-        let large = w >= 3200 && h >= 120;
-        let scale = if w.max(h) <= 2560 && w * h <= 4_400_000 {
-            3
-        } else {
-            2
-        };
-        let sw = if large { w * 2 / 3 } else { w * scale / 2 };
-        let sh = if large { h * 2 / 3 } else { h * scale / 2 };
+        let (num, den) = ocr_scale(w, h);
+        let sw = w * num / den;
+        let sh = h * num / den;
         let avg: usize = frame
             .data
             .chunks_exact(4)
@@ -598,41 +1159,15 @@ impl Reader {
                 }
             })
             .collect();
-        // Normalize the local background before binarizing mixed dark and colored panels.
-        if colorful && !large {
-            let stride = w as usize;
-            for by in (0..h as usize).step_by(32) {
-                let bottom = (by + 32).min(h as usize);
-                for bx in (0..w as usize).step_by(40) {
-                    let right = (bx + 40).min(stride);
-                    let mut s: Vec<_> = (by..bottom)
-                        .step_by(3)
-                        .flat_map(|y| {
-                            gray[y * stride + bx..y * stride + right]
-                                .iter()
-                                .step_by(3)
-                                .copied()
-                        })
-                        .collect();
-                    s.sort_unstable();
-                    let base = s[s.len() / 2] as i32;
-                    for y in by..bottom {
-                        for v in &mut gray[y * stride + bx..y * stride + right] {
-                            let diff = if base > 125 {
-                                base - *v as i32
-                            } else {
-                                *v as i32 - base
-                            };
-                            *v = (255
-                                - ((diff - 6).max(0) * 255
-                                    / ((base.max(255 - base) * 3 / 4).clamp(78, 150))))
-                            .clamp(0, 255) as u8;
-                        }
-                    }
-                }
+        let color_detail = colorful || color_edges(&gray, &frame.data, w as usize);
+        if num < den {
+            // Preserve chromatic strokes before reducing the frame. Once an
+            // equal-luminance edge is averaged into grayscale it cannot be
+            // recovered by a later threshold.
+            let mixed = !color_detail && has_mixed_polarity(&gray, w as usize, h as usize);
+            if color_detail {
+                normalize_local_blocks(&mut gray, w as usize, h as usize, Some(&frame.data));
             }
-        }
-        if large {
             // Downsample 150% desktop pixels. Use weighted samples instead of discarding
             // thin strokes. Keep the inverse transform tied to the actual raster size.
             let mut small = vec![0u8; (sw * sh) as usize];
@@ -650,15 +1185,26 @@ impl Reader {
                 }
             }
             gray = small;
-        } else if scale == 3 {
-            gray = enlarge(&gray, w as usize, h as usize)
+            if mixed {
+                normalize_local_blocks(&mut gray, sw as usize, sh as usize, None);
+            }
+        } else {
+            // Normalize the local background before binarizing mixed dark/light or colored panels.
+            if color_detail || has_mixed_polarity(&gray, w as usize, h as usize) {
+                normalize_local_blocks(&mut gray, w as usize, h as usize, Some(&frame.data));
+            }
+            if num > den {
+                gray = enlarge(&gray, w as usize, h as usize, false)
+            }
         }
         let mut out = vec![];
         let mut weak = Vec::new();
+        let mut short_words = Vec::new();
+        let mut lone_conf = 100.;
         unsafe {
             let l = &self.lib;
             (l.TessBaseAPISetImage)(self.api, gray.as_ptr(), sw, sh, 1, sw);
-            (l.TessBaseAPISetSourceResolution)(self.api, if large { 96 } else { 48 * scale });
+            (l.TessBaseAPISetSourceResolution)(self.api, if num > den { 144 } else { 96 });
             if (l.TessBaseAPIRecognize)(self.api, null_mut()) != 0 {
                 (l.TessBaseAPIClear)(self.api);
                 return Err("没能识别这个画面，请重试。".into());
@@ -688,20 +1234,17 @@ impl Reader {
                                 .collect::<Vec<_>>()
                                 .join(" ");
                             (l.TessDeleteText)(raw);
-                            if text.starts_with("| ") && text.split_whitespace().count() >= 4 {
-                                text.replace_range(..1, "I");
+                            if self.lang <= 1 {
+                                clean_english_ocr(&mut text);
                             }
-                            let add = |out: &mut Vec<Line>, text: String, (a, b, c, d): Area| {
-                                let num = if large { 3 } else { 2 };
-                                let x = (a * num / scale).max(0);
-                                let y = (b * num / scale).max(0);
-                                let width = ((c * num + scale - 1) / scale).min(w) - x;
-                                let height = ((d * num + scale - 1) / scale).min(h) - y;
+                            let add = |out: &mut Vec<Line>, text: String, bounds: Area| {
+                                let rect @ (_, _, width, height) =
+                                    ocr_rect(bounds, w, h, (num, den));
                                 if width > 4 && height >= 5 {
-                                    let rect = (x, y, width, height);
                                     out.push(Line {
                                         rect,
                                         text,
+                                        cell: None,
                                         translated: String::new(),
                                         color: frame.color(rect),
                                         height,
@@ -709,75 +1252,64 @@ impl Reader {
                                 }
                             };
                             if translate::foreign(&text, self.lang) && text.chars().count() <= 520 {
-                                let k = out.len();
-                                add(&mut out, text, (a, b, c, d));
-                                if let Some(line) = out.get(k) {
-                                    let conf = (l.TessResultIteratorConfidence)(it, 2);
-                                    if self.lang <= 1
-                                        && (conf < 74.
-                                            || (line.height <= 17 || colorful) && conf < 85.)
-                                        && line.text.is_ascii()
-                                        && !translate::verbatim(&line.text)
-                                    {
-                                        weak.push((k, conf));
+                                lone_conf = (l.TessResultIteratorConfidence)(it, 2);
+                                let buttons = if self.lang <= 1
+                                    && text.len() <= 96
+                                    && text.contains(' ')
+                                    && text.chars().all(|c| c.is_ascii_alphabetic() || c == ' ')
+                                {
+                                    let words = l.words(it);
+                                    (separate_buttons(&words)
+                                        && words
+                                            .iter()
+                                            .map(|w| w.0.as_str())
+                                            .eq(text.split_whitespace()))
+                                    .then_some(words)
+                                } else {
+                                    None
+                                };
+                                if let Some(words) = buttons {
+                                    for (word, bounds) in words {
+                                        add(&mut out, word, bounds);
+                                    }
+                                } else {
+                                    let k = out.len();
+                                    add(&mut out, text, (a, b, c, d));
+                                    if let Some(line) = out.get(k) {
+                                        let conf = lone_conf;
+                                        if self.lang <= 1
+                                            && (conf < 74.
+                                                || (line.height <= 17 || colorful) && conf < 85.)
+                                            && crate::paddle::eligible(frame, line.rect)
+                                            && crate::paddle::candidate(&line.text)
+                                        {
+                                            weak.push((k, conf));
+                                        }
                                     }
                                 }
-                            } else if self.lang == 0
+                            } else if self.lang == 1 && controls::possible_english_button(&text) {
+                                // A toolbar arrow can be recognized as a single
+                                // kana or Hangul glyph. Defer to the icon check.
+                                add(&mut out, text, (a, b, c, d));
+                            } else if self.lang <= 1
                                 && translate::chinese(&text)
-                                && text.chars().filter(char::is_ascii_alphabetic).count() >= 3
+                                && translate::has_latin_pair(&text)
                             {
                                 // Limit the cover to foreign word boxes, leaving adjacent Chinese labels untouched.
-                                let words = (l.TessResultIteratorCopy)(it);
-                                if !words.is_null() {
-                                    let mut run = String::new();
-                                    let mut rect = (0, 0, 0, 0);
-                                    loop {
-                                        let page = (l.TessResultIteratorGetPageIterator)(words);
-                                        let last =
-                                            (l.TessPageIteratorIsAtFinalElement)(page, 2, 3) != 0;
-                                        let raw = (l.TessResultIteratorGetUTF8Text)(words, 3);
-                                        let token = if raw.is_null() {
-                                            String::new()
-                                        } else {
-                                            let s = CStr::from_ptr(raw)
-                                                .to_string_lossy()
-                                                .trim()
-                                                .to_owned();
-                                            (l.TessDeleteText)(raw);
-                                            s
-                                        };
-                                        let valid = !token.is_empty()
-                                            && !translate::chinese(&token)
-                                            && (l.TessPageIteratorBoundingBox)(
-                                                page, 3, &mut a, &mut b, &mut c, &mut d,
-                                            ) != 0;
-                                        if valid {
-                                            if run.is_empty() {
-                                                rect = (a, b, c, d)
-                                            } else {
-                                                rect = (
-                                                    rect.0.min(a),
-                                                    rect.1.min(b),
-                                                    rect.2.max(c),
-                                                    rect.3.max(d),
-                                                );
-                                                run.push(' ');
-                                            }
-                                            run.push_str(&token);
-                                        }
-                                        if !valid || last {
-                                            if translate::foreign(&run, 0) {
-                                                add(&mut out, std::mem::take(&mut run), rect)
-                                            } else {
-                                                run.clear()
-                                            }
-                                        }
-                                        if last || (l.TessResultIteratorNext)(words, 3) == 0 {
-                                            break;
-                                        }
+                                mixed_words(l.words(it), |s, bounds| {
+                                    if self.lang == 1
+                                        && (!s.is_ascii() || !translate::foreign(&s, 1))
+                                    {
+                                        return;
                                     }
-                                    (l.TessResultIteratorDelete)(words);
-                                }
+                                    if s.eq_ignore_ascii_case("si") {
+                                        if short_words.len() < 4 {
+                                            short_words.push(ocr_rect(bounds, w, h, (num, den)));
+                                        }
+                                    } else {
+                                        add(&mut out, s, bounds);
+                                    }
+                                });
                             }
                         }
                     }
@@ -805,10 +1337,55 @@ impl Reader {
                 }
             }
         }
+        for rect in short_words {
+            let (x, y, w, h) = rect;
+            if w >= 5 && h >= 6 && w <= 3 * h && h <= 96 {
+                let top = (y - h / 3).max(0);
+                let crop = (x, top, w, y + h - top);
+                if let Some(s) = self
+                    .focus_row(frame, crop)
+                    .filter(|s| s.to_lowercase() == "sí")
+                {
+                    out.push(Line {
+                        rect: crop,
+                        text: s,
+                        translated: String::new(),
+                        cell: None,
+                        height: h,
+                        color: frame.color(crop),
+                    });
+                }
+            }
+        }
+        if matches!(self.lang, 0 | 2 | 3) {
+            if out.len() <= 1
+                && (out.is_empty()
+                    || lone_conf < 68.
+                    || out[0].text.chars().any(|c| matches!(c, 'ァ'..='ヺ'))
+                        && out[0].text.chars().any(|c| c.is_ascii_digit()))
+                && h <= 180
+                && w <= 960
+            {
+                self.retry_label(frame, &mut out);
+            }
+            if self.lang != 2 {
+                self.repair_hangul(frame, &mut out);
+            }
+            if self.lang != 3 {
+                for line in &mut out {
+                    join_japanese(&mut line.text);
+                    if self.lang == 0 && line.text.starts_with(|c: char| matches!(c, '가'..='힣'))
+                    {
+                        frame.hangul_spacing(line);
+                    }
+                }
+            }
+        }
         out.retain(|line| {
-            let (_, y, _, lh) = line.rect;
+            let (_, y, width, lh) = line.rect;
             !(lh < 22 && (y <= 2 || y + lh >= h - 5))
                 && line.text.chars().count() > 1
+                && !panel_border(&line.text, width, lh)
                 && !(lh >= 40
                     && line.text.len() < 12
                     && line.text.contains(']')
@@ -819,10 +1396,190 @@ impl Reader {
                 && !(lh >= 40 && line.text.split_whitespace().all(|v| v.chars().count() <= 1))
         });
         if self.lang <= 1 {
+            self.check_small_details(frame, &mut out);
+            controls::filter_icons(self, frame, &mut out);
+            subtitles::repair(self, frame, &mut out);
+            time_rows::repair(self, frame, &mut out);
             self.join_headings(frame, &mut out);
             self.repair_rows(frame, &mut out);
+            controls::recover(self, frame, &mut out);
+            out.sort_by_key(|r| (r.rect.1, r.rect.0));
         }
         Ok(out)
+    }
+    // A missing slash or a bracket in an extension can change a handle or
+    // file name. Require a second reading, agreeing on all remaining text.
+    fn check_small_details(&mut self, f: &Frame, lines: &mut [Line]) {
+        let mut budget = 5;
+        for l in lines {
+            if budget == 0 {
+                break;
+            }
+            if l.height > 24 || l.rect.2 > 1200 {
+                continue;
+            }
+            let s = &l.text;
+            let tag = s.starts_with(['r', 'u'])
+                && !s.contains('/')
+                && s.ends_with(" ago")
+                && s.contains(['·', '・', '•', '.', '-']);
+            let path = s.starts_with("export ")
+                && s.rsplit_once('.')
+                    .is_some_and(|(_, ext)| ext.len() <= 6 && ext.contains(['|', '[', ']']));
+            if !tag && !path {
+                if let Some(crop) = f.period_candidate(l.rect, s) {
+                    budget -= 1;
+                    if self
+                        .focus_text(f, crop, Focus::Native)
+                        .as_deref()
+                        .and_then(|v| v.strip_suffix('.'))
+                        == Some(s.as_str())
+                    {
+                        l.text.push('.');
+                        l.rect = crop;
+                    }
+                }
+                continue;
+            }
+            budget -= 1;
+            let (x, y, w, h) = l.rect;
+            let (crop, mode) = if tag && h <= 14 {
+                ((x - 1, y - 1, w + 2, h + 2), Focus::Handle)
+            } else {
+                (l.rect, Focus::Detail)
+            };
+            let Some(mut fresh) = self.focus_text(f, crop, mode) else {
+                continue;
+            };
+            clean_english_ocr(&mut fresh);
+            if tag {
+                let mut with_slash = s.clone();
+                with_slash.insert(1, '/');
+                if translate::post_separator(&with_slash).as_deref() == Some(fresh.as_str()) {
+                    l.text = fresh;
+                }
+            } else if crate::paddle::repaired_extension(s, &fresh)
+                && fresh
+                    .strip_prefix("export ")
+                    .is_some_and(|v| !v.contains(char::is_whitespace))
+            {
+                l.text = fresh;
+            }
+        }
+    }
+    fn retry_label(&mut self, f: &Frame, lines: &mut Vec<Line>) {
+        let (_, _, w, h) = f.area;
+        let Some(r @ (x, y, rw, rh)) = f.ink_bounds((0, 0, w, h)) else {
+            return;
+        };
+        if x < 2
+            || y < 2
+            || x + rw > w - 2
+            || y + rh > h - 2
+            || !(8..=68).contains(&rh)
+            || rw < rh
+            || rw > rh * 10
+        {
+            return;
+        }
+        let cfg = crate::config::Config {
+            lang: self.lang,
+            ..Default::default()
+        };
+        for mode in [Focus::Native, Focus::Wide] {
+            if mode == Focus::Wide && (rw > rh * 6 || self.lang == 3) {
+                break;
+            }
+            let Some(s) = self.focus_text(f, r, mode) else {
+                continue;
+            };
+            if !translate::known(&s, &cfg).is_some_and(|v| translate::chinese(&v) && v != s) {
+                continue;
+            }
+            if mode == Focus::Wide && !s.chars().any(|c| matches!(c, 'ァ'..='ヺ')) {
+                continue;
+            }
+            lines.clear();
+            lines.push(Line {
+                rect: r,
+                text: s,
+                translated: String::new(),
+                cell: None,
+                height: rh,
+                color: f.color(r),
+            });
+            break;
+        }
+    }
+    // Sparse page segmentation occasionally divides the left-hand syllables
+    // of one Korean line into half-height boxes. Require the suffix to agree
+    // exactly before replacing any such fragments.
+    fn repair_hangul(&mut self, f: &Frame, lines: &mut Vec<Line>) {
+        let hangul = |c: char| matches!(c, '가'..='힣');
+        let mut budget = 4;
+        for i in 0..lines.len() {
+            let (x, y, w, h) = lines[i].rect;
+            if budget == 0
+                || !(10..=56).contains(&h)
+                || w > 1400
+                || !lines[i].text.starts_with(hangul)
+                || lines[i].text.chars().filter(|&c| hangul(c)).count() < 3
+            {
+                continue;
+            }
+            let left = (x - 3 * h).max(0);
+            let strip = (left, y, x + w - left, h);
+            let mut fragments = Vec::new();
+            for (j, b) in lines.iter().enumerate() {
+                if i == j || b.text.is_empty() || overlap(b.rect, strip) == 0 {
+                    continue;
+                }
+                let (a, v, c, d) = b.rect;
+                if a < left
+                    || a >= x
+                    || a + c > x + w
+                    || v < y - 2
+                    || v + d > y + h + 2
+                    || d * 4 > h * 3
+                    || b.text.chars().any(|ch| ch.is_numeric())
+                {
+                    fragments.clear();
+                    break;
+                }
+                fragments.push(j);
+            }
+            if fragments.is_empty() {
+                continue;
+            }
+            let Some((a, _, _, _)) = f.ink_bounds(strip) else {
+                continue;
+            };
+            if a <= left || x - a < h / 2 {
+                continue;
+            }
+            let r = (a, y, x + w - a, h);
+            budget -= 1;
+            let Some(candidate) = self.focus_text(f, r, Focus::Hangul) else {
+                continue;
+            };
+            let compact = |s: &str| s.split_whitespace().collect::<String>();
+            let clean = compact(&candidate);
+            let suffix = compact(&lines[i].text);
+            let Some(prefix) = clean.strip_suffix(&suffix) else {
+                continue;
+            };
+            let n = prefix.chars().count() as i32;
+            if !(1..=4).contains(&n) || !prefix.chars().all(hangul) || (x - a - n * h).abs() > h / 2
+            {
+                continue;
+            }
+            for j in fragments {
+                lines[j].text.clear();
+            }
+            lines[i].rect = r;
+            lines[i].text = candidate;
+        }
+        lines.retain(|l| !l.text.is_empty());
     }
     fn repair_rows(&mut self, frame: &Frame, lines: &mut Vec<Line>) {
         // A page may split a line around a link, syntax mark or a change of typeface.
@@ -959,11 +1716,27 @@ impl Reader {
         lines.retain(|l| !l.text.is_empty());
     }
     fn focus_row(&mut self, f: &Frame, r: Area) -> Option<String> {
-        let (x, y, w, h) = r;
+        self.focus_text(f, r, Focus::Row)
+    }
+    fn focus_text(&mut self, f: &Frame, r: Area, mode: Focus) -> Option<String> {
+        let min_conf = match mode {
+            Focus::Row => 55,
+            Focus::Detail | Focus::Handle => 84,
+            Focus::Native | Focus::Wide => 78,
+            Focus::Hangul => 80,
+        };
+        let (_, _, fw, fh) = f.area;
+        let x = r.0.clamp(0, fw.max(0));
+        let y = r.1.clamp(0, fh.max(0));
+        let w = (r.0 + r.2).clamp(x, fw.max(0)) - x;
+        let h = (r.1 + r.3).clamp(y, fh.max(0)) - y;
+        if w <= 0 || h <= 0 || (x + w) > fw || (y + h) > fh {
+            return None;
+        }
         let sw = w + 32;
         let sh = h + 32;
         let mut buf = vec![255u8; (sw * sh) as usize];
-        let bg = f.color(r);
+        let bg = f.color((x, y, w, h));
         for row in 0..h {
             for col in 0..w {
                 let i = ((y + row) * f.area.2 + x + col) as usize * 4;
@@ -971,15 +1744,43 @@ impl Reader {
                     .map(|c| f.data[i + 2 - c].abs_diff((bg >> (c * 8)) as u8))
                     .max()
                     .unwrap_or_default();
-                buf[((row + 16) * sw + col + 16) as usize] = 255 - diff.saturating_mul(2);
+                let ink = if matches!(mode, Focus::Native | Focus::Detail | Focus::Handle) {
+                    diff
+                } else {
+                    diff.saturating_mul(2)
+                };
+                buf[((row + 16) * sw + col + 16) as usize] = 255 - ink;
             }
         }
-        let (sw, sh) = if h <= 24 {
-            buf = enlarge(&buf, sw as usize, sh as usize);
+        let (sw, sh) = if mode == Focus::Detail {
+            let mut large = Vec::with_capacity(buf.len() * 4);
+            for row in buf.chunks_exact(sw as usize) {
+                let start = large.len();
+                for &p in row {
+                    large.extend([p, p]);
+                }
+                large.extend_from_within(start..);
+            }
+            buf = large;
+            (sw * 2, sh * 2)
+        } else if mode == Focus::Wide {
+            // Half-width kana need wider strokes, not extra space between
+            // characters. Keep the white border and every ink column.
+            let sw = tighten_gaps(&mut buf, sw as usize, h as usize) as i32;
+            buf = enlarge(&buf, sw as usize, sh as usize, true);
+            (sw * 3 / 2, sh)
+        } else if h <= 24 && matches!(mode, Focus::Row | Focus::Handle) {
+            buf = enlarge(&buf, sw as usize, sh as usize, false);
             (sw * 3 / 2, sh * 3 / 2)
         } else {
             (sw, sh)
         };
+        self.read_row_buffer(&buf, sw, sh, min_conf)
+    }
+    fn read_row_buffer(&mut self, buf: &[u8], sw: i32, sh: i32, min_conf: i32) -> Option<String> {
+        if sw <= 0 || sh <= 0 || (sw as usize).checked_mul(sh as usize)? != buf.len() {
+            return None;
+        }
         unsafe {
             let l = &self.lib;
             (l.TessBaseAPISetPageSegMode)(self.api, 7);
@@ -988,13 +1789,278 @@ impl Reader {
             let result = if !raw.is_null() {
                 let s = CStr::from_ptr(raw).to_string_lossy().trim().to_owned();
                 (l.TessDeleteText)(raw);
-                ((l.TessBaseAPIMeanTextConf)(self.api) >= 55).then_some(s)
+                ((l.TessBaseAPIMeanTextConf)(self.api) >= min_conf).then_some(s)
             } else {
                 None
             };
             (l.TessBaseAPIClear)(self.api);
             (l.TessBaseAPISetPageSegMode)(self.api, 11);
             result
+        }
+    }
+}
+fn tighten_gaps(buf: &mut Vec<u8>, stride: usize, h: usize) -> usize {
+    let mut gaps = 0;
+    let mut keep = vec![true; stride];
+    for x in 16..stride - 16 {
+        if buf[x..].iter().step_by(stride).all(|&p| p == 255) {
+            gaps += 1;
+            keep[x] = gaps <= (h / 6).max(1);
+        } else {
+            gaps = 0;
+        }
+    }
+    let mut i = 0;
+    buf.retain(|_| {
+        i += 1;
+        keep[(i - 1) % stride]
+    });
+    keep.into_iter().filter(|v| *v).count()
+}
+// Tesseract's multilingual mode inserts spaces between Japanese tokens.
+// Keep Latin words, quantities and Korean spacing intact.
+fn join_japanese(s: &mut String) {
+    if !s.contains(' ') || !s.chars().any(|c| matches!(c, 'ぁ'..='ヺ'|'ｦ'..='ﾝ')) {
+        return;
+    }
+    let jp = |c: char| matches!(c, 'ぁ'..='ヿ'|'ｦ'..='ﾟ'|'\u{3400}'..='\u{9fff}'|'。'|'、'|'！'|'？'|'「'|'」');
+    let mut result = String::with_capacity(s.len());
+    for part in s.split_whitespace() {
+        if !result.is_empty()
+            && !(result.ends_with(jp) && (part.starts_with(jp) || part.starts_with(['?', '!'])))
+        {
+            result.push(' ');
+        }
+        result.push_str(part);
+    }
+    *s = result;
+    if s.ends_with(['?', '!']) && s.chars().rev().nth(1).is_some_and(jp) {
+        let mark = s.pop().unwrap();
+        s.push(if mark == '?' { '？' } else { '！' });
+    }
+}
+fn clean_english_ocr(s: &mut String) {
+    // Apply OCR-only repairs to unambiguous prose, never to typed input,
+    // file names, shell variables or single-letter UI labels.
+    if s.starts_with("l'Il ") || s.starts_with("l'll ") || s.starts_with("I'Il ") {
+        s.replace_range(..4, "I'll");
+    } else if s.ends_with(" ago") {
+        if let Some(t) = translate::post_separator(s) {
+            *s = t;
+        }
+    } else if s.starts_with("export ") {
+        // Preserve the variable, separators and case. Some OCR engines
+        // insert a space between the dot and slash in a relative path.
+        if let Some((var, path)) = s[7..].split_once("=. /") {
+            if !var.is_empty()
+                && !path.is_empty()
+                && var.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && !path.contains(char::is_whitespace)
+            {
+                s.remove(7 + var.len() + 2);
+            }
+        }
+    } else if (s.starts_with("l ") || s.starts_with("| ") || s.starts_with("lf "))
+        && s.split_whitespace().nth(3).is_some()
+    {
+        let next = s.split_whitespace().nth(1).unwrap_or_default();
+        let pronoun = matches!(
+            next,
+            "am" | "was"
+                | "have"
+                | "can"
+                | "will"
+                | "need"
+                | "want"
+                | "would"
+                | "do"
+                | "don't"
+                | "can't"
+                | "just"
+        ) || (next.len() >= 5
+            && next.ends_with("ed")
+            && next.chars().all(|c| c.is_ascii_lowercase()));
+        let condition = matches!(
+            next,
+            "the" | "a" | "an" | "you" | "your" | "we" | "this" | "that" | "it" | "there"
+        );
+        if ((s.starts_with("| ") || s.starts_with("l ")) && pronoun)
+            || (s.starts_with("lf ") && condition)
+        {
+            s.replace_range(..1, "I");
+        }
+    }
+}
+fn mixed_phrase(text: &str) -> bool {
+    // A short unit or identifier beside Chinese text is not a button.
+    text.chars().filter(|c| c.is_alphabetic()).nth(2).is_some()
+        || matches!(
+            text.trim().to_lowercase().as_str(),
+            "go" | "no" | "ok" | "sí" | "si" | "ja"
+        )
+}
+// A small colored control on an otherwise neutral page can disappear during
+// grayscale conversion. Look for repeated strong chroma-only edges.
+fn color_edges(gray: &[u8], bgra: &[u8], stride: usize) -> bool {
+    if stride < 8 {
+        return false;
+    }
+    // Subpixel font smoothing can also produce these edges on gray pages.
+    // Require a saturated field extending above and below at least one side.
+    let dy = stride * 4;
+    let panel = |i: usize| {
+        let p = &bgra[4 * i..4 * i + 3];
+        p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2]) > 64
+            && [i - dy, i + dy]
+                .into_iter()
+                .all(|j| (0..3).all(|c| p[c].abs_diff(bgra[j * 4 + c]) <= 12))
+    };
+    let mut hits = 0;
+    let mut first = 0;
+    for i in (0..gray.len().saturating_sub(4)).step_by(29) {
+        if i < dy
+            || i + dy + 4 >= gray.len()
+            || gray[i].abs_diff(gray[i + 4]) > 20
+            || i % stride >= stride - 4
+        {
+            continue;
+        }
+        let offset = i * 4;
+        if (0..3).any(|c| bgra[offset + c].abs_diff(bgra[offset + 16 + c]) > 72)
+            && (panel(i) || panel(i + 4))
+        {
+            if i - first > stride * 48 {
+                hits = 0;
+            }
+            if hits == 0 {
+                first = i;
+            }
+            hits += 1;
+            if hits >= 8 {
+                return true;
+            }
+        }
+    }
+    false
+}
+// Long panel outlines and separators can be read as a handful of letters.
+// A text box this sparse must not cover a whole row of unrelated controls.
+fn panel_border(s: &str, w: i32, h: i32) -> bool {
+    if w < 256 || w < h * 8 || !s.is_ascii() {
+        return false;
+    }
+    let letters = s.bytes().filter(|b| !b.is_ascii_whitespace()).count() as i32;
+    w * 2 > letters * 3 * h
+}
+fn has_mixed_polarity(gray: &[u8], w: usize, h: usize) -> bool {
+    if w < 120 || h < 64 {
+        return false;
+    }
+    let mut dark_blocks = 0usize;
+    let mut light_blocks = 0usize;
+    let mut total = 0usize;
+    let mut samples = [0u8; 168];
+    for by in (0..h).step_by(32) {
+        let bottom = (by + 32).min(h);
+        for bx in (0..w).step_by(40) {
+            let right = (bx + 40).min(w);
+            let mut len = 0usize;
+            for y in (by..bottom).step_by(3) {
+                for &v in gray[y * w + bx..y * w + right].iter().step_by(3) {
+                    if len >= samples.len() {
+                        break;
+                    }
+                    samples[len] = v;
+                    len += 1;
+                }
+            }
+            if len == 0 {
+                continue;
+            }
+            samples[..len].sort_unstable();
+            let base = samples[len / 2];
+            if base < 95 {
+                dark_blocks += 1;
+            } else if base > 160 {
+                light_blocks += 1;
+            }
+            total += 1;
+        }
+    }
+    // On large pages a contrasting toolbar can be a tiny fraction of the
+    // frame. Still require several blocks, not just isolated dark glyphs.
+    let needed = total.div_ceil(10).min(12);
+    needed > 0 && dark_blocks >= needed && light_blocks >= needed
+}
+fn normalize_local_blocks(gray: &mut [u8], w: usize, h: usize, bgra: Option<&[u8]>) {
+    fn distance(p: &[u8], bg: &[u8; 4]) -> i32 {
+        p[0].abs_diff(bg[0])
+            .max(p[1].abs_diff(bg[1]))
+            .max(p[2].abs_diff(bg[2])) as i32
+    }
+    // Keep luminance in the high byte. Its median still selects the background
+    // while retaining the actual colour for text of almost equal luminance.
+    let mut samples = [0u32; 168];
+    for by in (0..h).step_by(32) {
+        let bottom = (by + 32).min(h);
+        for bx in (0..w).step_by(40) {
+            let right = (bx + 40).min(w);
+            let mut len = 0usize;
+            for y in (by..bottom).step_by(3) {
+                for x in (bx..right).step_by(3) {
+                    let i = y * w + x;
+                    let v = gray[i];
+                    samples[len] = u32::from_le_bytes(match bgra {
+                        Some(p) => [p[4 * i], p[4 * i + 1], p[4 * i + 2], v],
+                        None => [v; 4],
+                    });
+                    len += 1;
+                }
+            }
+            samples[..len].sort_unstable();
+            let base = samples[len / 2].to_le_bytes()[3] as i32;
+            // Only a dominant, nearly uniform colour can support either ink
+            // polarity. Keep the directional filter on textures and edges.
+            // A saturated stroke on a gradient can lie exactly at the median
+            // luminance. Either quartile can still establish the background.
+            let bg = [len / 2, len / 4, len * 3 / 4]
+                .into_iter()
+                .map(|i| samples[i].to_le_bytes())
+                .find(|bg| {
+                    samples[..len]
+                        .iter()
+                        .filter(|s| distance(&s.to_le_bytes(), bg) <= 12)
+                        .count()
+                        * 5
+                        >= len * 3
+                });
+            let contrast = (base.max(255 - base) * 3 / 4).clamp(78, 150);
+            for y in by..bottom {
+                for (x, v) in gray[y * w + bx..y * w + right].iter_mut().enumerate() {
+                    let diff = if let Some(bg) = bg {
+                        let delta = (base - *v as i32).abs();
+                        if let Some(p) = bgra {
+                            // Suppress small colour shifts from gradients and
+                            // subpixel rendering. Strong chroma can rescue a
+                            // stroke that disappears in grayscale.
+                            let i = 4 * (y * w + bx + x);
+                            let channel = distance(&p[i..], &bg);
+                            if channel > delta + 48 {
+                                delta.max((channel - 12) * 2 / 3)
+                            } else {
+                                delta
+                            }
+                        } else {
+                            delta
+                        }
+                    } else if base > 125 {
+                        base - *v as i32
+                    } else {
+                        *v as i32 - base
+                    };
+                    *v = (255 - (diff - 6).max(0) * 255 / contrast).clamp(0, 255) as u8;
+                }
+            }
         }
     }
 }
@@ -1070,9 +2136,16 @@ fn paragraphs(mut lines: Vec<Line>) -> Vec<Line> {
                 && !separate(&line.text)
                 && !separate(&prev.text)
                 && !(ph <= prev.height * 2
-                    && pw < h * 14
-                    && prev.text.chars().next().is_some_and(char::is_uppercase)
-                    && line.text.chars().next().is_some_and(char::is_uppercase))
+                    && line.text.chars().next().is_some_and(char::is_uppercase)
+                    && (translate::countdown(&prev.text).is_some()
+                        || (prev.text.chars().next().is_some_and(char::is_uppercase)
+                            && (pw < h * 14
+                        // A short, larger heading can be wider than the first
+                        // body line. Do not join a new capitalized sentence.
+                        || (prev.height * 5 >= h * 6
+                            && gap * 2 >= h
+                            && !prev.text.ends_with([',', '-', '–', '—', '/'])
+                            && prev.text.split_whitespace().count() <= 7)))))
                 && gap <= h * 9 / 10
                 && (px - x).abs() <= h
                 && (prev.height - h).abs() <= h / 3
@@ -1080,9 +2153,15 @@ fn paragraphs(mut lines: Vec<Line>) -> Vec<Line> {
                 && w >= h * 2
                 && pw * 2 >= w
                 && prev.text.len() + line.text.len() < 530
-                && !prev
+                && (!prev
                     .text
                     .ends_with(['.', '?', '!', ':', '。', '！', '？', ';'])
+                    || ((prev.text.ends_with(" e.g.") || prev.text.ends_with(" i.e."))
+                        && line
+                            .text
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_lowercase())))
                 && is_similar(prev.color, line.color)
             {
                 let union = (x.min(px), py, (x + w).max(px + pw) - x.min(px), y + h - py);
@@ -1144,23 +2223,432 @@ fn is_similar(a: u32, b: u32) -> bool {
         .all(|n| ((a >> n) & 255).abs_diff((b >> n) & 255) < 22)
 }
 pub fn reading_order(lines: &mut [Line]) {
+    // A late batch can contain earlier paragraphs. Start in visual order
+    // even for two lines, and allow slight baseline jitter within a row.
+    lines.sort_by_key(|l| (l.rect.1, l.rect.0));
+    if lines.iter().any(|l| l.cell.is_some()) {
+        return;
+    }
+    let mut i = 0;
+    while i < lines.len() {
+        let mut j = i + 1;
+        while j < lines.len()
+            && lines[j].rect.1 - lines[i].rect.1 <= lines[j].height.min(lines[i].height) / 3
+        {
+            j += 1;
+        }
+        lines[i..j].sort_by_key(|l| l.rect.0);
+        i = j;
+    }
+    // Require a real gutter between multi-line paragraphs on both sides.
+    // A spanning heading/footer may sit outside the columns; a spanning
+    // paragraph inside them is evidence against a single two-column layout.
     if lines.len() < 4 {
         return;
     }
-    let mid = (lines.iter().map(|l| l.rect.0 + l.rect.2).max().unwrap()
-        + lines.iter().map(|l| l.rect.0).min().unwrap())
-        / 2;
-    if lines
+    let left_edge = lines.iter().map(|l| l.rect.0).min().unwrap();
+    let page_width = lines.iter().map(|l| l.rect.0 + l.rect.2).max().unwrap() - left_edge;
+    let mut body: Vec<_> = lines
         .iter()
-        .all(|l| l.rect.0 >= mid || l.rect.0 + l.rect.2 <= mid)
-        && lines.iter().filter(|l| l.rect.3 > l.height * 2).count() >= 2
+        .filter(|l| l.rect.3 > l.height * 2 && l.rect.2 * 5 < page_width * 4)
+        .map(|l| l.rect)
+        .collect();
+    if body.len() < 2 {
+        return;
+    }
+    body.sort_by_key(|r| r.0);
+    let mut right = body[0].0 + body[0].2;
+    let mut gap = 0;
+    let mut mid = 0;
+    for &(x, _, w, _) in &body[1..] {
+        if x - right > gap {
+            gap = x - right;
+            mid = right + gap / 2;
+        }
+        right = right.max(x + w);
+    }
+    if gap < 10 {
+        return;
+    }
+    let left = |r: &Area| r.0 + r.2 <= mid;
+    let extent = |side: bool| {
+        body.iter()
+            .filter(|r| left(r) == side)
+            .fold((i32::MAX, i32::MIN), |(top, bot), r| {
+                (top.min(r.1), bot.max(r.1 + r.3))
+            })
+    };
+    let (a, b) = extent(true);
+    let (c, d) = extent(false);
+    if a.max(c) >= b.min(d) {
+        return;
+    }
+    let mut top = a.min(c);
+    // A pair of short headings belongs with its own columns. A lone
+    // page heading or a toolbar above the gutter stays in page order.
+    let heading = |side: bool, first: i32| {
+        let x = body
+            .iter()
+            .filter(|r| left(r) == side && r.1 == first)
+            .map(|r| r.0)
+            .min()?;
+        lines
+            .iter()
+            .filter(|l| {
+                let r = l.rect;
+                left(&r) == side
+                    && (r.0 - x).abs() <= l.height
+                    && r.3 <= l.height * 2
+                    && (0..=l.height).contains(&(first - r.1 - r.3))
+            })
+            .max_by_key(|l| l.rect.1)
+    };
+    if let (Some(h1), Some(h2)) = (heading(true, a), heading(false, c)) {
+        if (h1.rect.1 - h2.rect.1).abs() <= h1.height.min(h2.height) / 2 {
+            top = top.min(h1.rect.1.min(h2.rect.1));
+        }
+    }
+    let bottom = b.max(d);
+    if !lines
+        .iter()
+        .any(|l| l.rect.0 < mid && !left(&l.rect) && l.rect.1 < bottom && l.rect.1 + l.rect.3 > top)
     {
-        lines.sort_by_key(|l| (l.rect.0 >= mid, l.rect.1, l.rect.0));
+        lines.sort_by_key(|l| {
+            let r = l.rect;
+            if r.1 + r.3 <= top {
+                0
+            } else if r.1 >= bottom {
+                3
+            } else if left(&r) {
+                1
+            } else {
+                2
+            }
+        });
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn english_filter_uses_installed_script_pack_and_keeps_standalone_fallback() {
+        assert_eq!(
+            recognition_model(1, |_| true),
+            recognition_model(0, |_| true)
+        );
+        assert_eq!(recognition_model(1, |name| name == "eng"), "eng");
+        assert_eq!(recognition_model(1, |name| name != "chi_sim"), "eng");
+        assert_eq!(recognition_model(2, |_| true), "jpn");
+        assert!(!translate::foreign("中文说明", 1));
+        assert!(!translate::foreign("ログイン", 1));
+        assert!(translate::foreign("Sign in", 1));
+    }
+    #[test]
+    fn reading_order_keeps_headers_and_separates_uneven_columns() {
+        let row = |s: &str, r: Area| Line {
+            rect: r,
+            text: s.into(),
+            translated: String::new(),
+            height: 18,
+            color: 0,
+            cell: None,
+        };
+        let mut lines = vec![
+            row("footer", (0, 300, 1000, 28)),
+            row("right1", (690, 70, 310, 65)),
+            row("left1", (0, 71, 620, 65)),
+            row("title", (0, 0, 1000, 40)),
+            row("left2", (0, 164, 620, 65)),
+            row("right2", (690, 164, 310, 65)),
+        ];
+        let order = |lines: &[Line]| {
+            lines
+                .iter()
+                .map(|l| l.text.clone())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        reading_order(&mut lines);
+        assert_eq!(order(&lines), "title left1 left2 right1 right2 footer");
+        let mut pair = lines.clone();
+        pair.push(row("left-heading", (0, 45, 210, 19)));
+        pair.push(row("right-heading", (690, 44, 180, 19)));
+        reading_order(&mut pair);
+        assert_eq!(
+            order(&pair),
+            "title left-heading left1 left2 right-heading right1 right2 footer"
+        );
+        lines.push(row("middle", (0, 139, 1000, 20)));
+        reading_order(&mut lines);
+        assert_eq!(
+            order(&lines),
+            "title left1 right1 middle left2 right2 footer"
+        );
+        for l in &mut lines {
+            l.rect.3 = 18;
+        }
+        reading_order(&mut lines);
+        assert_eq!(
+            order(&lines),
+            "title left1 right1 middle left2 right2 footer"
+        );
+    }
+    #[test]
+    fn split_only_recognizable_spaced_buttons_with_matching_word_boxes() {
+        let words = vec![
+            ("Open".into(), (0, 5, 43, 21)),
+            ("Settings".into(), (74, 4, 130, 20)),
+        ];
+        assert!(separate_buttons(&words));
+        assert!(!separate_buttons(&[
+            words[0].clone(),
+            ("Settings".into(), (48, 4, 105, 20))
+        ]));
+        assert!(!separate_buttons(&[
+            words[0].clone(),
+            ("Folder".into(), (74, 4, 130, 20))
+        ]));
+        let mut read = vec![];
+        mixed_words(
+            vec![
+                ("文本".into(), (1, 1, 30, 19)),
+                ("Go".into(), (40, 3, 68, 21)),
+                ("说明".into(), (80, 1, 110, 19)),
+                ("V".into(), (120, 2, 130, 21)),
+            ],
+            |s, r| read.push((s, r)),
+        );
+        assert_eq!(read, vec![("Go".into(), (40, 3, 68, 21))]);
+    }
+    #[test]
+    fn period_probe_requires_separated_baseline_ink_and_space() {
+        let mut f = Frame {
+            area: (0, 0, 140, 32),
+            data: vec![255; 140 * 32 * 4],
+        };
+        let r = (10, 4, 100, 18);
+        let text = "They went home early";
+        assert_eq!(f.period_candidate(r, text), None);
+        for y in 16..18 {
+            for x in 112..114 {
+                f.data[(y * 140 + x) * 4..(y * 140 + x) * 4 + 3].fill(0);
+            }
+        }
+        assert_eq!(f.period_candidate(r, text), Some((10, 4, 106, 18)));
+        assert_eq!(f.period_candidate(r, "They went home early."), None);
+        assert_eq!(f.period_candidate(r, "GPU"), None);
+        assert_eq!(f.period_candidate((40, 4, 100, 18), text), None);
+        f.data[(7 * 140 + 113) * 4] = 0;
+        assert_eq!(f.period_candidate(r, text), None);
+    }
+    #[test]
+    fn korean_spacing_needs_visible_gaps_and_existing_breaks() {
+        let mut f = Frame {
+            area: (0, 0, 116, 24),
+            data: vec![255; 116 * 24 * 4],
+        };
+        let mut row = Line {
+            rect: (2, 2, 112, 20),
+            height: 20,
+            color: 0xffffff,
+            cell: None,
+            text: "가 나 다 라 마".into(),
+            translated: String::new(),
+        };
+        for x in [2, 22, 48, 68, 94] {
+            for y in 5..20 {
+                f.data[(y * 116 + x) * 4..(y * 116 + x + 16) * 4].fill(0);
+            }
+        }
+        f.hangul_spacing(&mut row);
+        assert_eq!(row.text, "가나 다라 마");
+        for text in ["가 나다 라 마", "변경 시 5 GB", "설 정 을 ABC"] {
+            row.text = text.to_owned();
+            f.hangul_spacing(&mut row);
+            assert_eq!(row.text, text);
+        }
+    }
+    #[test]
+    fn japanese_spacing_keeps_latin_units_and_korean_word_boundaries() {
+        for (s, want) in [
+            ("設定 を 開い て くだ さい 。", "設定を開いてください。"),
+            ("USB 接続 を 24 V に 設定", "USB 接続を 24 V に設定"),
+            ("설정을 열어 주세요.", "설정을 열어 주세요."),
+            ("Open settings", "Open settings"),
+        ] {
+            let mut x = s.to_owned();
+            join_japanese(&mut x);
+            assert_eq!(x, want);
+        }
+        let mut pixels = vec![255; 48 * 56];
+        for i in [16, 17, 28, 29] {
+            pixels[48 * 22 + i] = 0;
+        }
+        let w = tighten_gaps(&mut pixels, 48, 24);
+        assert_eq!(pixels.len(), w * 56);
+        assert_eq!(pixels.iter().filter(|v| **v == 0).count(), 4);
+        assert_eq!(enlarge(&pixels, w, 56, true).len(), (w * 3 / 2) * 56);
+    }
+    fn event_frame(ids: &[u8]) -> (Frame, Vec<Line>) {
+        let mut f = Frame {
+            area: (-100, 30, 160, 120),
+            data: vec![0; 160 * 120 * 4],
+        };
+        let band = LogBand {
+            top: 10,
+            step: 20,
+            count: ids.len() as i32,
+            left: 30,
+            right: 140,
+        };
+        let mut rows = vec![];
+        for (i, &id) in ids.iter().enumerate() {
+            let y = band.top + i as i32 * band.step;
+            if id == 0 {
+                continue;
+            }
+            f.data[((y + 4) * 160 + 50) as usize * 4] = id;
+            rows.push(Line {
+                rect: (40, y, 60, 18),
+                text: format!("Event {id}"),
+                translated: format!("事件 {id}"),
+                color: 0,
+                height: 15,
+                cell: Some(Cell {
+                    ink: 0xffffff,
+                    log: Some(band),
+                }),
+            });
+        }
+        (f, rows)
+    }
+    #[test]
+    fn rounding_the_grid_does_not_clear_verified_variants() {
+        let (a, rows) = event_frame(&[1, 2, 3, 4]);
+        let (b, mut alt) = event_frame(&[5, 6, 7, 8]);
+        let mut history = LogHistory::default();
+        history.remember(&a, &rows);
+        for (n, l) in alt.iter_mut().enumerate() {
+            let band = l.cell.as_mut().unwrap().log.as_mut().unwrap();
+            band.left += 1;
+            band.right += 2;
+            band.step -= 1;
+            band.top += 2;
+            l.rect.1 = band.top + n as i32 * band.step;
+        }
+        history.remember(&b, &alt);
+        let mut result = vec![rows[1].clone()];
+        history.fill(&a, &mut result);
+        result.sort_by_key(|l| l.rect.1);
+        assert_eq!(result, rows);
+    }
+    #[test]
+    fn log_history_requires_exact_glyphs_and_preserves_new_suffixes() {
+        let (a, rows) = event_frame(&[1, 2, 3, 4]);
+        let mut history = LogHistory::default();
+        history.remember(&a, &rows);
+        let (b, alternate) = event_frame(&[5, 6, 7, 8]);
+        history.remember(&b, &alternate);
+        let (mut next, expected) = event_frame(&[4, 5, 3, 1]);
+        // Allow different vertical padding but reject one extra pixel at the end.
+        next.data[(14 * 160 + 50) * 4] = 0;
+        next.data[(15 * 160 + 50) * 4] = 4;
+        next.data[(59 * 160 + 129) * 4] = 1;
+        let mut found = vec![expected[1].clone()];
+        history.fill(&next, &mut found);
+        found.sort_by_key(|l| l.rect.1);
+        assert_eq!(
+            found,
+            vec![
+                expected[0].clone(),
+                expected[1].clone(),
+                expected[3].clone()
+            ]
+        );
+        next.area.0 += 1;
+        let mut moved = vec![expected[1].clone()];
+        history.fill(&next, &mut moved);
+        assert_eq!(moved.len(), 1);
+    }
+    #[test]
+    fn repeated_messages_follow_local_scroll_without_reusing_unknown_or_empty_rows() {
+        let (old, mut rows) = event_frame(&[1, 2, 1, 3, 1]);
+        let (mut next, expected) = event_frame(&[2, 1, 3, 4, 0]);
+        next.data[12 * 160 * 4..12 * 160 * 4 + 72].fill(128);
+        let mut delayed = vec![];
+        old.project_logs(&next, &rows, &mut delayed);
+        old.track_hint(&next, &mut rows, 7);
+        for mut placed in [delayed, rows] {
+            placed.sort_by_key(|l| l.rect.1);
+            assert_eq!(placed, expected[..3]);
+        }
+    }
+    #[test]
+    fn same_pixels_with_different_meanings_stay_in_their_slots() {
+        let (frame, mut source) = event_frame(&[1, 2, 1, 3]);
+        source[0].translated = "端口".into();
+        source[2].translated = "港口".into();
+        let mut out = Vec::new();
+        frame.project_logs(&frame, &source, &mut out);
+        assert_eq!(out, source);
+        let mut history = LogHistory::default();
+        history.remember(&frame, &source);
+        let (next, rows) = event_frame(&[4, 1, 5, 3]);
+        let mut retained = vec![rows[3].clone()];
+        history.fill(&next, &mut retained);
+        assert_eq!(retained, vec![rows[3].clone()]);
+        frame.project_logs(&next, &source, &mut out);
+        assert!(!out[4..].iter().any(|l| l.rect.1 == rows[1].rect.1));
+    }
+    #[test]
+    fn unsampled_ink_and_capture_padding_differ() {
+        let f = Frame {
+            area: (0, 0, 192, 128),
+            data: vec![255; 192 * 128 * 4],
+        };
+        let mut other = f.clone();
+        for p in other.data.chunks_exact_mut(4) {
+            p[3] = 0;
+        }
+        assert!(f.same_image(&other));
+        assert!(f.same(&other, (0, 0, 192, 128)));
+        for y in 8..23 {
+            for x in [10, 22, 28, 37] {
+                other.data[(y * 192 + x) * 4] = 0;
+            }
+        }
+        assert_eq!(f.signature(), other.signature());
+        assert!(!f.same_image(&other));
+    }
+    #[test]
+    fn trailing_pixel_outside_sampled_hash_expires_the_whole_row() {
+        let (f, rows) = event_frame(&[1, 2, 3, 4]);
+        for y in [9, 13, 28] {
+            let mut next = f.clone();
+            next.data[(y * 160 + 121) * 4] = 255;
+            assert_eq!(f.signature(), next.signature());
+            assert!(f.same(&next, rows[0].rect));
+            assert!(!f.matches_line(&next, &rows[0]));
+            let mut result = vec![];
+            f.project_logs(&next, &rows, &mut result);
+            assert_eq!(result, rows[1..]);
+        }
+    }
+    #[test]
+    fn no_late_log_on_changed_window_or_new_suffix() {
+        let (old, mut rows) = event_frame(&[1, 2, 3, 4]);
+        let mut next = old.clone();
+        next.area.2 = 140;
+        let mut projected = vec![];
+        old.project_logs(&next, &rows, &mut projected);
+        assert!(projected.is_empty());
+        next = old.clone();
+        rows[0].cell.as_mut().unwrap().log = None;
+        next.data[(11 * 160 + 101) * 4] = 99;
+        assert!(!old.matches_line(&next, &rows[0]));
+        old.track(&next, &mut rows);
+        assert_eq!(rows.len(), 3);
+    }
     #[test]
     fn control_mask_clips_to_window_on_another_monitor() {
         let mut data = [7; 4 * 4 * 3];
@@ -1229,6 +2717,7 @@ mod tests {
             height: 20,
             color: 0,
             text: "Error".into(),
+            cell: None,
             translated: "错误".into(),
         }];
         b.data[4 * (300 * 80 + 101)] = 0;
@@ -1258,6 +2747,7 @@ mod tests {
             height: 20,
             color: 0,
             text: "Move".into(),
+            cell: None,
             translated: String::new(),
         };
         let mut after = frame.clone();
@@ -1289,12 +2779,20 @@ mod tests {
             height: 25,
             color: 0,
             text: text.into(),
+            cell: None,
             translated: String::new(),
         };
         let old = [make(40, 80, "Docs"), make(161, 90, "Examples")];
         let mut fresh = vec![make(40, 211, "Docs 00 Examples")];
         restore_stable(&frame, &frame, &old, &mut fresh);
         assert_eq!(fresh, old);
+        let mut next = frame.clone();
+        next.data[(31 * 500 + 250) * 4] = 230;
+        let old = [make(40, 200, "Automatic retry mode")];
+        let changed = make(40, 240, "Automatic retry mode off");
+        let mut fresh = vec![changed.clone()];
+        restore_stable(&frame, &next, &old, &mut fresh);
+        assert_eq!(fresh, [changed]);
     }
     #[test]
     fn changed_button_cannot_return_with_old_caption() {
@@ -1307,6 +2805,7 @@ mod tests {
             height: 25,
             color: 0,
             text: "Save".into(),
+            cell: None,
             translated: "保存".into(),
         };
         let mut next = original.clone();
@@ -1322,6 +2821,7 @@ mod tests {
             height: 20,
             color: 0,
             text: t.into(),
+            cell: None,
             translated: String::new(),
         };
         let v = paragraphs(vec![make(12, "3.1.1. Numbers"), make(40, "3.1.2. Text")]);
@@ -1347,6 +2847,7 @@ mod tests {
             height: 25,
             color: 0,
             text: s.into(),
+            cell: None,
             translated: String::new(),
         };
         let blocks = paragraphs(vec![
@@ -1368,5 +2869,239 @@ mod tests {
         let mut moved = frame.clone();
         moved.area.0 = 16;
         assert!(carry(&moved, &frame, &[]).is_none());
+    }
+    #[test]
+    fn log_history_ignores_row_above_first_slot() {
+        let (f, rows) = event_frame(&[1, 2, 3, 4]);
+        let mut history = LogHistory::default();
+        history.remember(&f, &rows);
+        let mut above = rows[0].clone();
+        above.translated = "越界行".into();
+        above.rect.1 = rows[0].rect.1 - 12;
+        history.remember(&f, &[above]);
+        let mut result = vec![rows[1].clone()];
+        history.fill(&f, &mut result);
+        assert!(result.iter().all(|l| l.translated != "越界行"));
+    }
+    #[test]
+    fn mixed_polarity_normalizes_dark_and_light_panes_to_dark_on_light() {
+        let w = 160;
+        let h = 64;
+        let mut gray = vec![240u8; w * h];
+        for y in 0..h {
+            for x in 0..w / 2 {
+                gray[y * w + x] = 20;
+            }
+        }
+        // Light text on dark left pane and dark text on light right pane.
+        gray[16 * w + 20] = 235;
+        gray[16 * w + 100] = 15;
+        assert!(has_mixed_polarity(&gray, w, h));
+        normalize_local_blocks(&mut gray, w, h, None);
+        assert!(gray[16 * w + 10] > 230 && gray[16 * w + 90] > 230);
+        assert!(gray[16 * w + 20] < 40 && gray[16 * w + 100] < 40);
+        let uniform = vec![240u8; w * h];
+        assert!(!has_mixed_polarity(&uniform, w, h));
+    }
+    #[test]
+    fn flat_midtones_retain_light_and_dark_ink() {
+        for (base, ink) in [(140u8, 255), (110, 0)] {
+            let mut gray = vec![base; 40 * 32];
+            gray[11] = ink;
+            gray[12] += 5;
+            normalize_local_blocks(&mut gray, 40, 32, None);
+            assert!(gray[11] < 20);
+            assert_eq!(gray[12], 255);
+        }
+    }
+    #[test]
+    fn status_and_heading_stay_separate_from_instructions() {
+        let row = |y, h, t: &str| Line {
+            rect: (10, y, 280, h),
+            height: h,
+            text: t.into(),
+            translated: String::new(),
+            cell: None,
+            color: 0,
+        };
+        for (first, second, count) in [
+            (
+                row(10, 18, "Changes were saved"),
+                row(36, 14, "Open the new file."),
+                2,
+            ),
+            (
+                row(10, 18, "2 hours remaining"),
+                row(36, 18, "Leave it to cool."),
+                2,
+            ),
+            (
+                row(10, 18, "2 hours remaining"),
+                row(36, 18, "to finish the job."),
+                1,
+            ),
+            (
+                row(10, 18, "The screen shows there are"),
+                row(36, 18, "12 minutes remaining"),
+                1,
+            ),
+            (
+                row(10, 18, "The visitors arrived from"),
+                row(36, 18, "New York yesterday."),
+                1,
+            ),
+            (
+                row(10, 18, "Give your plant two hours"),
+                row(36, 14, "of sun every day."),
+                1,
+            ),
+        ] {
+            assert_eq!(paragraphs(vec![first, second]).len(), count);
+        }
+    }
+    #[test]
+    fn only_join_abbreviations_to_lowercase_continuations() {
+        let row = |y, t: &str| Line {
+            rect: (10, y, 260, 18),
+            height: 18,
+            text: t.into(),
+            translated: String::new(),
+            cell: None,
+            color: 0,
+        };
+        let a = "Choose a color, e.g.";
+        let p = paragraphs(vec![row(10, a), row(33, "blue or green.")]);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].text, "Choose a color, e.g. blue or green.");
+        assert_eq!(
+            paragraphs(vec![row(10, a), row(33, "Edit settings.")]).len(),
+            2
+        );
+        assert_eq!(
+            paragraphs(vec![row(10, "Choose a color."), row(33, "blue or green.")]).len(),
+            2
+        );
+    }
+    #[test]
+    fn english_ocr_repairs_require_sentence_or_ui_context() {
+        for (s, t) in [
+            ("| can finish this today.", "I can finish this today."),
+            (
+                "lf you need help, contact us.",
+                "If you need help, contact us.",
+            ),
+            (
+                "l tried a different monitor.",
+                "I tried a different monitor.",
+            ),
+            (
+                "export APP_DIR=. /assets/ui.json",
+                "export APP_DIR=./assets/ui.json",
+            ),
+            ("@sam - 12 minutes ago", "@sam · 12 minutes ago"),
+            ("r/demo ・2 hours ago", "r/demo · 2 hours ago"),
+            ("u/example . 1 day ago", "u/example · 1 day ago"),
+        ] {
+            let mut text = s.to_owned();
+            clean_english_ocr(&mut text);
+            assert_eq!(text, t);
+        }
+        for s in [
+            "| Open recent files",
+            "lf file.txt",
+            "l = 1 + 2",
+            "l on the left",
+            "Limit -2 hours ago",
+            "export DIR=. /a b",
+            "export FOO=./data/frag.]son",
+        ] {
+            let mut text = s.to_owned();
+            clean_english_ocr(&mut text);
+            assert_eq!(text, s);
+        }
+    }
+    #[test]
+    fn panel_edges_cannot_cover_multiple_controls() {
+        assert!(panel_border("ee", 3840, 14));
+        assert!(panel_border("LJE | CJL", 1250, 109));
+        assert!(!panel_border("I/O", 48, 16));
+        assert!(!panel_border("Manage storage devices", 339, 22));
+        assert!(!panel_border("Open    Settings    Help", 360, 18));
+    }
+    #[test]
+    fn a_small_isoluminant_label_is_not_lost_in_a_neutral_page() {
+        let (w, h) = (320, 160);
+        let mut pixels = vec![255; w * h * 4];
+        let mut gray = vec![255; w * h];
+        for y in 60..90 {
+            for x in 80..152 {
+                let i = y * w + x;
+                pixels[i * 4..i * 4 + 3].copy_from_slice(if x % 8 < 4 {
+                    &[39, 68, 217]
+                } else {
+                    &[1, 172, 35]
+                });
+                gray[i] = 110;
+            }
+        }
+        assert!(color_edges(&gray, &pixels, w));
+        assert!(!color_edges(&gray, &vec![255; pixels.len()], w));
+        assert!(!color_edges(&[22; 3], &[22; 12], 3));
+    }
+    #[test]
+    fn color_keeps_equal_brightness_strokes_in_a_partial_edge_block() {
+        let (w, h) = (53, 35);
+        // RGB (217,68,39) and (35,172,1) differ by only one gray level.
+        let mut bgra = [39, 68, 217, 255].repeat(w * h);
+        let mut gray = vec![145; w * h];
+        let i = 33 * w + 50;
+        bgra[i * 4..i * 4 + 4].copy_from_slice(&[1, 172, 35, 255]);
+        gray[i] = 144;
+        normalize_local_blocks(&mut gray, w, h, Some(&bgra));
+        assert!(gray[i] < 10);
+        assert_eq!(gray[i - 1], 255);
+    }
+    #[test]
+    fn color_gradient_can_have_ink_at_the_median_luminance() {
+        let mut gray = Vec::new();
+        let mut pixels = Vec::new();
+        for _ in 0..32 {
+            for x in 0..40 {
+                let (color, luma) = match x {
+                    0..18 => ([40, 69, 218, 255], 144),
+                    18..24 => ([1, 170, 35, 255], 145),
+                    _ => ([38, 67, 216, 255], 146),
+                };
+                pixels.extend(color);
+                gray.push(luma);
+            }
+        }
+        normalize_local_blocks(&mut gray, 40, 32, Some(&pixels));
+        assert!(gray[19] < 10);
+        assert_eq!((gray[0], gray[30]), (255, 255));
+    }
+    #[test]
+    fn textured_blocks_keep_the_directional_filter() {
+        let mut gray = [80, 160].repeat(20 * 32);
+        gray[1] = 255;
+        normalize_local_blocks(&mut gray, 40, 32, None);
+        assert_eq!(gray[0], 98);
+        assert_eq!(gray[1], 255);
+    }
+    #[test]
+    fn wide_strips_keep_small_glyphs_and_map_edges_outwards() {
+        let strip = ocr_scale(3201, 136);
+        assert_eq!(strip, (3, 2));
+        assert_eq!(
+            ocr_rect((4781, 183, 4801, 204), 3201, 136, strip),
+            (3187, 122, 14, 14)
+        );
+        assert_eq!(ocr_scale(3840, 400), (1, 1));
+        let desktop = ocr_scale(3840, 2160);
+        assert_eq!(desktop, (2, 3));
+        assert_eq!(
+            ocr_rect((1, 3, 17, 13), 3840, 2160, desktop),
+            (1, 4, 25, 16)
+        );
     }
 }

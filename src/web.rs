@@ -65,9 +65,32 @@ pub struct Page {
     pub lines: Vec<Line>,
     masks: Vec<Area>,
     bounds: Option<Area>,
+    retry_ocr: bool,
     pub direct: bool,
 }
 impl Page {
+    // Called only after the first direct read disagreed with the frame.
+    fn recheck(&mut self, retry: Self, stale: bool) {
+        self.lines.clear();
+        if !retry.direct
+            || self.bounds != retry.bounds
+            || !matches!(self.bounds, Some((_, _, w, h)) if w > 0 && h > 0)
+        {
+            // An empty direct result skips OCR when the viewport or masks are uncertain.
+            return;
+        }
+        self.masks.extend(retry.masks);
+        if stale {
+            // OCR can use the common viewport, excluding sensitive fields from either read.
+            if self.retry_ocr && retry.retry_ocr {
+                self.direct = false;
+            }
+        } else {
+            self.lines = retry.lines;
+            self.lines
+                .retain(|line| !self.masks.iter().any(|&m| overlaps(m, line.rect)));
+        }
+    }
     pub fn protect(&self, frame: &mut Arc<Frame>) {
         let Some((left, top, w, h)) = self.bounds else {
             return;
@@ -109,6 +132,7 @@ pub struct BrowserReader {
 // Keep only one batch of fingerprints. No screen pixels or text are retained.
 fn fingerprints(frame: &Frame, lines: &[Line]) -> Vec<(u64, u64)> {
     use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut contrast = Vec::new();
     lines
         .iter()
         .map(|line| {
@@ -117,9 +141,21 @@ fn fingerprints(frame: &Frame, lines: &[Line]) -> Vec<(u64, u64)> {
             let (x, y, w, h) = line.rect;
             let mut pixels = DefaultHasher::new();
             (w, h).hash(&mut pixels);
+            // Compare glyph shapes across theme changes, ignoring capture alpha.
+            let [r, g, b, _] = line.color.to_le_bytes();
             for row in (y..y + h).step_by(3) {
                 let start = ((row * frame.area.2 + x) * 4) as usize;
-                pixels.write(&frame.data[start..start + w as usize * 4]);
+                let data = &frame.data[start..start + w as usize * 4];
+                contrast.clear();
+                contrast.extend(
+                    data.chunks_exact(4)
+                        .map(|p| p[0].abs_diff(b).max(p[1].abs_diff(g)).max(p[2].abs_diff(r))),
+                );
+                let peak = contrast.iter().copied().max().unwrap_or(0);
+                for value in &mut contrast {
+                    *value = u8::from(peak > 35 && *value > peak / 2);
+                }
+                pixels.write(&contrast);
             }
             (key.finish(), pixels.finish())
         })
@@ -161,24 +197,38 @@ impl BrowserReader {
             previous_window: 0,
         }
     }
-    pub fn scan(&mut self, handle: usize, frame: &Arc<Frame>, lang: usize) -> Page {
-        let mut page = self.query(handle, frame, lang);
-        if page.direct {
-            let mut marks = fingerprints(frame, &page.lines);
-            if self.previous_window == handle && inconsistent(&self.previous, &marks) {
-                // Edge may return pre-scroll text at intermediate coordinates.
-                std::thread::sleep(Duration::from_millis(185));
-                page = self.query(handle, frame, lang);
+    fn verify_direct(
+        &mut self,
+        handle: usize,
+        frame: &Frame,
+        page: &mut Page,
+        retry: impl FnOnce(&mut Self) -> Page,
+    ) {
+        if !page.direct {
+            return;
+        }
+        let mut marks = fingerprints(frame, &page.lines);
+        if self.previous_window == handle && inconsistent(&self.previous, &marks) {
+            let retry = retry(self);
+            marks = fingerprints(frame, &retry.lines);
+            page.recheck(retry, inconsistent(&self.previous, &marks));
+            if page.lines.len() != marks.len() {
                 marks = fingerprints(frame, &page.lines);
-                if inconsistent(&self.previous, &marks) {
-                    page.lines.clear();
-                    page.direct = true;
-                    marks.clear();
-                }
             }
+        }
+        // A rejected read must not let the same stale text pass on the next scan.
+        if page.direct && !marks.is_empty() {
             self.previous = marks;
             self.previous_window = handle;
         }
+    }
+    pub fn scan(&mut self, handle: usize, frame: &Arc<Frame>, lang: usize) -> Page {
+        let mut page = self.query(handle, frame, lang);
+        self.verify_direct(handle, frame, &mut page, |reader| {
+            // Edge may return pre-scroll text at intermediate coordinates.
+            std::thread::sleep(Duration::from_millis(185));
+            reader.query(handle, frame, lang)
+        });
         if page.bounds.is_none() {
             let mut rect = RECT::default();
             let valid = unsafe { GetWindowRect(HWND(handle as _), &mut rect) }.is_ok();
@@ -227,15 +277,17 @@ fn overlaps(a: Area, b: Area) -> bool {
     a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3
 }
 fn ink(f: &Frame, (x, y, w, h): Area) -> bool {
-    let (mut lo, mut hi) = (255, 0);
+    let (mut lo, mut hi) = ([255; 3], [0; 3]);
     for j in (y + 1..y + h - 1).step_by(2) {
         for i in (x..x + w).step_by((w / 160).max(1) as usize) {
             let p = (j * f.area.2 + i) as usize * 4;
-            let v = f.data[p + 1];
-            lo = lo.min(v);
-            hi = hi.max(v);
-            if hi - lo > 35 {
-                return true;
+            for channel in 0..3 {
+                let v = f.data[p + channel];
+                lo[channel] = lo[channel].min(v);
+                hi[channel] = hi[channel].max(v);
+                if hi[channel] - lo[channel] > 35 {
+                    return true;
+                }
             }
         }
     }
@@ -335,7 +387,13 @@ fn clean_banner(text: &str) -> &str {
 // Leave the site's own price in place. Require a real empty gap in the pixels.
 fn product_cells(f: &Frame, line: &Line) -> Option<Vec<Line>> {
     static ROW: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)^(.+?) (out of stock|in stock|sold out|[$€£]\s*[\d.,]+)$").unwrap()
+        // Keep the inventory negation with the status, as in translate::STOCK.
+        regex::Regex::new(concat!(
+            r"(?i)^(.+?) ((?:(?:not|no longer|(?:is|are|was|were)n['’]t) ",
+            r"(?:(?:currently|now|yet|presently|actually|still) )?)?",
+            r"(?:out of stock|in stock|sold out)|[$€£]\s*[\d.,]+)$",
+        ))
+        .unwrap()
     });
     let (x, y, w, h) = line.rect;
     if w < 6 * h || h > 72 {
@@ -369,15 +427,43 @@ fn product_cells(f: &Frame, line: &Line) -> Option<Vec<Line>> {
     }
     Some(cells)
 }
+fn closing_punctuation(text: &str) -> bool {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(',' | '.' | '!' | '?' | ':' | ';') => chars.next().is_none_or(char::is_whitespace),
+        Some(')' | ']' | '，' | '。' | '！' | '？' | '：' | '；' | '、' | '）' | '」' | '】') => {
+            true
+        }
+        _ => false,
+    }
+}
+fn append_fragment(text: &mut String, next: &str) {
+    if !closing_punctuation(next) && !text.ends_with(['(', '[', '（', '「', '【']) {
+        text.push(' ');
+    }
+    text.push_str(next);
+}
+fn narrow_count(text: &str, rect: Area) -> bool {
+    rect.2 <= rect.3 && !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
+}
+fn web_fragment(text: &str, rect: Area, lang: usize) -> bool {
+    translate::foreign(text, lang) || (lang <= 1 && narrow_count(text, rect))
+}
 fn coalesce(items: Vec<Line>) -> Vec<Line> {
+    // A count is only useful between words. It must never become a translation row.
+    let (counts, items): (Vec<_>, Vec<_>) = items
+        .into_iter()
+        .partition(|line| narrow_count(&line.text, line.rect));
     let mut out: Vec<Line> = vec![];
     for mut item in items {
         if let Some(last) = out.last_mut() {
             let (x, y, w, h) = last.rect;
             let (u, v, _, d) = item.rect;
-            let same_panel = [0, 8, 16].into_iter().all(|shift| {
-                ((last.color >> shift) & 255).abs_diff((item.color >> shift) & 255) < 24
-            });
+            let same_panel = |color: u32| {
+                [0, 8, 16].into_iter().all(|shift| {
+                    ((last.color >> shift) & 255).abs_diff((color >> shift) & 255) < 24
+                })
+            };
             let inline = (y + h - v).abs() < last.height / 2
                 && x.abs_diff(u) < last.height as u32
                 && last.height.abs_diff(item.height) < 10;
@@ -389,29 +475,50 @@ fn coalesce(items: Vec<Line>) -> Vec<Line> {
                 && vertical * horizontal * 2 >= (w * h).min(item.rect.2 * d);
             let continuous = last.text.ends_with([',', '，', '-'])
                 || item.text.chars().next().is_some_and(char::is_lowercase)
+                || (gap >= 0 && closing_punctuation(&item.text))
                 || matches!(last.text.as_str(), "The" | "An" | "A" | "Learn")
                     && (gap <= last.height / 2 || inline);
-            if nested
-                || same_panel
-                    && continuous
+            let mut between = counts
+                .iter()
+                .filter(|n| overlaps(n.rect, (x + w, v, gap, d)));
+            let count = if gap > 0 { between.next() } else { None };
+            let join = if let Some(n) = count {
+                let (a, b, c, e) = n.rect;
+                between.next().is_none()
+                    && same_panel(n.color)
+                    && last.text.ends_with(|ch: char| ch.is_ascii_alphabetic())
+                    && item.text.starts_with(|ch: char| ch.is_ascii_alphabetic())
+                    && (0..=last.height / 2).contains(&(a - x - w))
+                    && (0..=last.height / 2).contains(&(u - a - c))
+                    && (v - y - h + last.height).abs() < 6
+                    && (b - v).abs() < 6
+                    && (e - last.height).abs() < 6
+                    && (d - last.height).abs() < 6
+            } else {
+                continuous
                     && ((inline && !last.text.ends_with(['.', '?', '!', ':']))
                         || (gap >= 0
                             && gap <= last.height / 2
                             && (v - y - h + last.height).abs() < 6
                             && d <= last.height * 2))
-            {
-                if last.text == item.text || last.text.contains(&item.text) {
+            };
+            if nested || same_panel(item.color) && join {
+                // A parent and a nested link can repeat the same text. Adjacent
+                // spans can legitimately say "very very" or "button on".
+                if nested && last.text.contains(&item.text) {
                     continue;
                 }
-                if item.text.contains(&last.text) {
+                if nested && item.text.contains(&last.text) {
                     *last = item;
                     continue;
                 }
-                if last.text.len() + item.text.len() < 900 {
-                    let expanded = combine(last.rect, item.rect);
-                    last.text.push(' ');
-                    last.text.push_str(&item.text);
-                    last.rect = expanded;
+                if last.text.len() + item.text.len() + count.map_or(0, |n| n.text.len() + 1) < 900 {
+                    if let Some(n) = count {
+                        append_fragment(&mut last.text, &n.text);
+                        last.rect = combine(last.rect, n.rect);
+                    }
+                    append_fragment(&mut last.text, &item.text);
+                    last.rect = combine(last.rect, item.rect);
                     last.height = last.height.max(item.height);
                     // A wrapped link may grow over its preceding article.
                     while out.len() > 1 {
@@ -423,8 +530,7 @@ fn coalesce(items: Vec<Line>) -> Vec<Line> {
                         let first = &mut out[i];
                         first.rect = combine(first.rect, following.rect);
                         first.height = first.height.max(following.height);
-                        first.text.push(' ');
-                        first.text.push_str(&following.text);
+                        append_fragment(&mut first.text, &following.text);
                     }
                     continue;
                 }
@@ -502,12 +608,20 @@ unsafe fn read(ui: &IUIAutomation, handle: usize, f: &Frame, lang: usize) -> Opt
     if n > 2400 {
         return Some(page);
     }
+    // A partial inspection can still supply validated static text. It must not
+    // enable a new pixel read after a stale direct result.
+    let mut masks_known = true;
     let mut candidates = vec![];
     for i in 0..n {
         let el = items.GetElement(i).ok()?;
         let Ok(rect) = el.CachedBoundingRectangle() else {
+            masks_known = false;
             continue;
         };
+        if rect.right <= rect.left || rect.bottom <= rect.top {
+            masks_known = false;
+            continue;
+        }
         let Some(r) = clipped(rect, f.area) else {
             continue;
         };
@@ -517,9 +631,13 @@ unsafe fn read(ui: &IUIAutomation, handle: usize, f: &Frame, lang: usize) -> Opt
             page.masks.push(r);
             continue;
         }
-        if (el.CachedControlType().ok()? == UIA_TextControlTypeId
-            && el.CachedIsKeyboardFocusable().map_or(true, |v| v.as_bool()))
-            || r.2 < 8
+        if el.CachedControlType().ok()? == UIA_TextControlTypeId
+            && el.CachedIsKeyboardFocusable().map_or(true, |v| v.as_bool())
+        {
+            masks_known = false;
+            continue;
+        }
+        if r.2 < 8
             || r.3 < 8
             || r.3 > 540
             || !overlaps(r, viewport)
@@ -567,6 +685,7 @@ unsafe fn read(ui: &IUIAutomation, handle: usize, f: &Frame, lang: usize) -> Opt
             continue;
         }
         let Ok(parent) = walker.GetParentElement(&el) else {
+            masks_known = false;
             continue;
         };
         if !ui.CompareElements(&doc, &parent).is_ok_and(|v| v.as_bool()) {
@@ -574,6 +693,8 @@ unsafe fn read(ui: &IUIAutomation, handle: usize, f: &Frame, lang: usize) -> Opt
                 || parent.CurrentIsPassword().is_ok_and(|v| v.as_bool())
             {
                 page.masks.push(r)
+            } else {
+                masks_known = false;
             }
             continue;
         }
@@ -618,14 +739,17 @@ unsafe fn read(ui: &IUIAutomation, handle: usize, f: &Frame, lang: usize) -> Opt
                 range.MoveEndpointByRange(end_ep, last, end_ep).ok()?
             }
         }
-        if range
+        match range
             .GetAttributeValue(UIA_IsReadOnlyAttributeId)
             .ok()
             .and_then(|v| bool::try_from(&v).ok())
-            == Some(false)
         {
-            page.masks.push(r);
-            continue;
+            Some(false) => {
+                page.masks.push(r);
+                continue;
+            }
+            Some(true) => {}
+            None => masks_known = false,
         }
         let layout = measured(&range, f.area, r);
         if partial && layout.is_none() {
@@ -685,7 +809,7 @@ unsafe fn read(ui: &IUIAutomation, handle: usize, f: &Frame, lang: usize) -> Opt
             continue;
         }
         if text.is_empty()
-            || !translate::foreign(&text, lang)
+            || !web_fragment(&text, r, lang)
             || text.contains('\u{fffc}')
             || text.chars().any(|ch| matches!(ch, '\u{e000}'..='\u{f8ff}'))
             || matches!(
@@ -714,6 +838,7 @@ unsafe fn read(ui: &IUIAutomation, handle: usize, f: &Frame, lang: usize) -> Opt
         let line = Line {
             rect: r,
             text,
+            cell: None,
             translated: String::new(),
             color: f.color(r),
             height: layout.map_or(approx, |v| v.1),
@@ -730,6 +855,7 @@ unsafe fn read(ui: &IUIAutomation, handle: usize, f: &Frame, lang: usize) -> Opt
     page.lines = coalesce(page.lines);
     page.lines
         .retain(|line| !page.masks.iter().any(|&mask| overlaps(mask, line.rect)));
+    page.retry_ocr = masks_known && rejected == 0;
     page.direct = page.lines.len() >= 3
         && page.lines.len() > rejected * 2
         && page.lines.iter().any(|l| l.text.len() >= 18);
@@ -738,6 +864,33 @@ unsafe fn read(ui: &IUIAutomation, handle: usize, f: &Frame, lang: usize) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn span(x: i32, w: i32, text: &str) -> Line {
+        Line {
+            rect: (x, 20, w, 20),
+            text: text.into(),
+            cell: None,
+            translated: String::new(),
+            height: 20,
+            color: 0,
+        }
+    }
+    #[test]
+    fn colored_ink_ignores_alpha_and_uniform_backgrounds() {
+        let mut f = Frame {
+            area: (0, 0, 12, 8),
+            data: [10, 40, 190, 255].repeat(12 * 8),
+        };
+        let p = 4 * (12 * 3 + 5);
+        f.data[p + 3] = 0;
+        assert!(!ink(&f, f.area));
+        for channel in 0..3 {
+            f.data[p + channel] += 35;
+            assert!(!ink(&f, f.area));
+            f.data[p + channel] += 1;
+            assert!(ink(&f, f.area));
+            f.data[p + channel] -= 36;
+        }
+    }
     #[test]
     fn product_stock_and_price() {
         let mut f = Frame {
@@ -747,6 +900,7 @@ mod tests {
         let mut item = Line {
             rect: (0, 1, 380, 32),
             text: "4GB RAM Out of stock".into(),
+            cell: None,
             translated: String::new(),
             height: 32,
             color: 0xffffff,
@@ -761,10 +915,40 @@ mod tests {
         assert_eq!(cells.len(), 2);
         assert!(cells[0].rect.2 < 110 && cells[1].rect.0 > 240);
         assert_eq!(cells[1].text, "Out of stock");
+        for status in [
+            "In stock",
+            "Not in stock",
+            "Not out of stock",
+            "No longer in stock",
+            "isn’t currently out of stock",
+            "weren't yet in stock",
+            "Not sold out",
+        ] {
+            item.text = format!("4GB RAM {status}");
+            let cells = product_cells(&f, &item).unwrap();
+            assert_eq!(cells[0].text, "4GB RAM");
+            assert_eq!(cells[1].text, status);
+            if matches!(status, "Not in stock" | "Not out of stock") {
+                let translation =
+                    translate::known(&cells[1].text, &crate::config::Config::default());
+                assert_eq!(
+                    translation.as_deref(),
+                    Some(if status == "Not in stock" {
+                        "暂时缺货"
+                    } else {
+                        "有货"
+                    })
+                );
+            }
+        }
         item.text = "2GB RAM $90.00".into();
         let cells = product_cells(&f, &item).unwrap();
         assert_eq!(cells.len(), 1);
         assert_eq!(cells[0].text, "2GB RAM");
+        for pixel in f.data.chunks_exact_mut(4) {
+            pixel.swap(0, 1);
+        }
+        assert_eq!(product_cells(&f, &item).unwrap()[0].rect, cells[0].rect);
         assert_eq!(clean_banner("Discount 15% Dismiss alert 2"), "Discount 15%");
         assert_eq!(clean_banner("Dismiss alert 3"), "");
     }
@@ -775,12 +959,214 @@ mod tests {
         assert!(!inconsistent(&old, &[(1, 2), (2, 4), (3, 10), (5, 10)]));
     }
     #[test]
+    fn repeated_stale_reads_preserve_verified_shapes_across_themes() {
+        let panel = |background: [u8; 4], ink: [u8; 4], offset: usize| {
+            let mut frame = Frame {
+                area: (0, 0, 200, 50),
+                data: background.repeat(200 * 50),
+            };
+            let mut page = Page {
+                bounds: Some(frame.area),
+                direct: true,
+                retry_ocr: true,
+                ..Page::default()
+            };
+            for i in 0..4 {
+                let x = 50 * i;
+                for y in 22..38 {
+                    let p = 4 * (200 * y + x + offset);
+                    frame.data[p..p + 4].copy_from_slice(&ink);
+                }
+                let mut line = span(x as i32, 40, &format!("Product description {i}"));
+                line.color = frame.color(line.rect);
+                page.lines.push(line);
+            }
+            (frame, page)
+        };
+        let mut reader = BrowserReader {
+            tx: mpsc::sync_channel(1).0,
+            blocked_until: Instant::now(),
+            previous: vec![],
+            previous_window: 0,
+        };
+        let (light, mut original) = panel([255; 4], [0; 4], 5);
+        reader.verify_direct(7, &light, &mut original, |_| panic!());
+        let verified = reader.previous.clone();
+        let dark = |offset| panel([32, 18, 0, 0], [50, 122, 220, 255], offset);
+        let (recolored, mut page) = dark(5);
+        reader.verify_direct(7, &recolored, &mut page, |_| panic!());
+        assert_eq!(reader.previous, verified);
+        for masks_known in [true, false, true] {
+            let (moved, mut page) = dark(15);
+            let (_, mut retry) = dark(15);
+            retry.retry_ocr = masks_known;
+            reader.verify_direct(7, &moved, &mut page, |_| retry);
+            assert!(page.lines.is_empty());
+            assert_eq!(page.direct, !masks_known);
+            assert_eq!(reader.previous, verified);
+        }
+        let (moved, mut page) = dark(15);
+        page.masks.push((192, 20, 6, 20));
+        let (_, mut fresh) = dark(15);
+        for line in &mut fresh.lines {
+            line.text.push_str(" updated");
+        }
+        fresh.lines[3].rect.2 = 50;
+        reader.verify_direct(7, &moved, &mut page, |_| fresh);
+        assert!(page.direct);
+        assert_eq!(page.lines.len(), 3);
+        assert!(page.lines.iter().all(|l| l.text.ends_with(" updated")));
+        assert_eq!(reader.previous, fingerprints(&moved, &page.lines));
+    }
+    #[test]
+    fn stale_recheck_preserves_both_masks_and_document_bounds() {
+        let page = |x| Page {
+            direct: true,
+            retry_ocr: true,
+            bounds: Some((10, 10, 200, 130)),
+            lines: vec![span(15, 40, "Moved"), span(130, 60, "Visible")],
+            masks: vec![(x, 20, 40, 20)],
+        };
+        let mut stale = page(15);
+        stale.recheck(page(70), true);
+        assert!(!stale.direct && stale.lines.is_empty());
+        let mut f = Arc::new(Frame {
+            area: (-20, -30, 220, 150),
+            data: vec![0; 220 * 150 * 4],
+        });
+        stale.protect(&mut f);
+        let pixel = |x: usize, y: usize| f.data[4 * (220 * y + x)];
+        for x in [5, 20, 80, 215] {
+            assert_eq!(pixel(x, 25), 255);
+        }
+        assert_eq!(pixel(150, 25), 0);
+        assert_eq!(pixel(150, 5), 255);
+        let mut refreshed = page(15);
+        refreshed.recheck(page(70), false);
+        assert!(refreshed.direct);
+        assert_eq!(refreshed.lines.len(), 1);
+        assert_eq!(refreshed.lines[0].text, "Visible");
+        for first_unknown in [true, false] {
+            let (mut first, mut retry) = (page(15), page(70));
+            first.retry_ocr = !first_unknown;
+            retry.retry_ocr = first_unknown;
+            first.recheck(retry, true);
+            assert!(first.direct && first.lines.is_empty());
+        }
+    }
+    #[test]
+    fn incomplete_or_moved_recheck_cannot_enable_ocr() {
+        let viewport = Some((10, 10, 200, 130));
+        for (bounds, direct) in [
+            (None, true),
+            (viewport, false),
+            (Some((11, 10, 200, 130)), true),
+        ] {
+            let mut first = Page {
+                bounds: viewport,
+                direct: true,
+                retry_ocr: true,
+                lines: vec![span(15, 40, "Old")],
+                ..Page::default()
+            };
+            first.recheck(
+                Page {
+                    bounds,
+                    direct,
+                    retry_ocr: true,
+                    ..Page::default()
+                },
+                true,
+            );
+            assert!(first.direct && first.lines.is_empty());
+        }
+    }
+    #[test]
+    fn narrow_count_survives_only_between_aligned_english_words() {
+        let left = span(0, 60, "Delete");
+        let count = span(60, 10, "3");
+        let right = span(70, 50, "files?");
+        for lang in [0, 1] {
+            let items = vec![left.clone(), count.clone(), right.clone()];
+            assert!(items.iter().all(|s| web_fragment(&s.text, s.rect, lang)));
+            assert_eq!(coalesce(items), [span(0, 120, "Delete 3 files?")]);
+        }
+        assert!(!web_fragment("3", count.rect, 2));
+        assert!(!web_fragment("3", (60, 20, 80, 20), 1));
+        assert!(coalesce(vec![count.clone()]).is_empty());
+        assert_eq!(coalesce(vec![left.clone(), count.clone()]), [left.clone()]);
+        assert_eq!(
+            coalesce(vec![count.clone(), right.clone()]),
+            [right.clone()]
+        );
+
+        let mut badge = count.clone();
+        badge.color = 0xffffff;
+        let mut raised = count.clone();
+        raised.rect.1 -= 8;
+        for middle in [badge, raised] {
+            let rows = coalesce(vec![left.clone(), middle, right.clone()]);
+            assert_eq!(rows, [left.clone(), right.clone()]);
+            assert!(rows.iter().all(|row| !overlaps(row.rect, count.rect)));
+        }
+        let rows = coalesce(vec![
+            left.clone(),
+            count,
+            span(70, 10, "4"),
+            span(80, 50, "files?"),
+        ]);
+        assert_eq!(rows, [left, span(80, 50, "files?")]);
+    }
+    #[test]
+    fn recheck_drops_a_merged_line_when_only_the_count_is_masked() {
+        let count = span(64, 10, "3");
+        let mut page = Page {
+            bounds: Some((0, 0, 200, 100)),
+            masks: vec![count.rect],
+            ..Page::default()
+        };
+        let retry = Page {
+            direct: true,
+            bounds: page.bounds,
+            lines: coalesce(vec![span(0, 60, "Delete"), count, span(78, 50, "files?")]),
+            ..Page::default()
+        };
+        assert_eq!(retry.lines, [span(0, 128, "Delete 3 files?")]);
+        page.recheck(retry, false);
+        assert!(page.lines.is_empty());
+    }
+    #[test]
+    fn adjacent_fragments_keep_embedded_words_and_punctuation() {
+        let rows = coalesce(vec![
+            span(0, 130, "The login button"),
+            span(134, 20, "on"),
+            span(158, 65, "the right"),
+            span(227, 90, ", very"),
+            span(321, 35, "very"),
+            span(360, 60, "small."),
+        ]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].text,
+            "The login button on the right, very very small."
+        );
+        assert_eq!(rows[0].rect, (0, 20, 420, 20));
+        let nested = coalesce(vec![
+            span(0, 130, "The login button"),
+            span(75, 50, "button"),
+        ]);
+        assert_eq!(nested.len(), 1);
+        assert_eq!(nested[0].text, "The login button");
+        assert!(!closing_punctuation(".NET Framework"));
+    }
+    #[test]
     fn article_link_and_colored_panels() {
         let row = |rect, t: &str, color| Line {
             rect,
             text: t.into(),
             height: 32,
             color,
+            cell: None,
             translated: String::new(),
         };
         let lines = coalesce(vec![
@@ -791,6 +1177,7 @@ mod tests {
         ]);
         assert_eq!(lines.len(), 2);
         assert!(lines[0].text.starts_with("The Geminids"));
+        assert_eq!(lines[0].text, "The Geminids, which occur in December.");
     }
     #[test]
     fn wrapped_links_do_not_cover_each_other() {
@@ -799,6 +1186,7 @@ mod tests {
             text: text.to_owned(),
             height: 24,
             color: 0,
+            cell: None,
             translated: String::new(),
         };
         let rows = coalesce(vec![

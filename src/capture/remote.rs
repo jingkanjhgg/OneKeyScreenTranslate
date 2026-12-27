@@ -65,16 +65,17 @@ pub(super) struct Reader {
     host: HWND,
     window: HWND,
     cover: HWND,
+    bar: HWND,
     size: (i32, i32),
     buffer: Vec<u8>,
 }
 
 impl Reader {
-    pub fn matches(&self, area: Area, cover: HWND) -> bool {
-        self.size == (area.2, area.3) && self.cover == cover
+    pub fn matches(&self, area: Area, cover: HWND, bar: HWND) -> bool {
+        self.size == (area.2, area.3) && self.cover == cover && self.bar == bar
     }
 
-    pub fn new((_, _, w, h): Area, cover: HWND) -> Option<Self> {
+    pub fn new((_, _, w, h): Area, cover: HWND, bar: HWND) -> Option<Self> {
         if w <= 0 || h <= 0 || i64::from(w) * i64::from(h) > 48_000_000 || cover.is_null() {
             return None;
         }
@@ -101,6 +102,7 @@ impl Reader {
                 ),
                 window: null_mut(),
                 cover,
+                bar,
                 size: (w, h),
                 buffer: Vec::new(),
             };
@@ -139,8 +141,23 @@ impl Reader {
         // Filtering a hidden window can succeed but miss its next visible
         // surface. Refresh the private filter after every show or recreation,
         // including a hide/show cycle between polls.
-        let mut cover = self.cover;
-        if unsafe { MagSetWindowFilterList(self.window, MW_FILTERMODE_EXCLUDE, 1, &mut cover) } == 0
+        let mut excludes = [self.cover, self.bar];
+        let count = if !self.bar.is_null() && self.bar != self.cover {
+            2
+        } else {
+            1
+        };
+        // Prefer excluding both overlay and control bar so underlying pixels
+        // stay intact (no artificial white cutout). Fall back to masking bar
+        // only if the OS refuses the multi-window filter list.
+        let filtered_bar = count == 2
+            && unsafe {
+                MagSetWindowFilterList(self.window, MW_FILTERMODE_EXCLUDE, 2, excludes.as_mut_ptr())
+            } != 0;
+        if !filtered_bar
+            && unsafe {
+                MagSetWindowFilterList(self.window, MW_FILTERMODE_EXCLUDE, 1, excludes.as_mut_ptr())
+            } == 0
         {
             return None;
         }
@@ -155,7 +172,9 @@ impl Reader {
         if ok == 0 || frame.data.is_empty() {
             return None;
         }
-        mask_controls(&mut frame.data, area, bar);
+        if !filtered_bar {
+            mask_controls(&mut frame.data, area, bar);
+        }
         if let Some(old) = previous.filter(|old| old.area == area && old.data == frame.data) {
             self.buffer = frame.data;
             return Some(old.clone());

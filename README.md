@@ -1,17 +1,19 @@
-# 一键屏译 · OneKeyScreenTranslate
+# 启元翻译
 
 把电脑屏幕上的外文翻成简体中文，显示在原文所在的位置。适合看新闻、逛国外商店、读外文教程。滚动网页后停一下，程序会继续翻译新内容。
 
-**[下载 Windows 版](https://github.com/jingkanjhgg/OneKeyScreenTranslate/releases/download/v2.2.4/OneKeyScreenTranslate-2.2.4-windows-x64.zip)**　·　[所有版本和校验值](https://github.com/jingkanjhgg/OneKeyScreenTranslate/releases)　·　[English](README.en.md)　·　[模型与接口](docs/models.md)　·　[参与开发](CONTRIBUTING.md)
+**[下载 Windows 版（v2.2.5）](https://github.com/jingkanjhgg/OneKeyScreenTranslate/releases/download/v2.2.5/QiyuanTranslate-2.2.5-windows-x64.zip)**　·　[所有版本和校验值](https://github.com/jingkanjhgg/OneKeyScreenTranslate/releases)　·　[English](README.en.md)　·　[模型与接口](docs/models.md)　·　[参与开发](CONTRIBUTING.md)
 
-![一键屏译主界面，左侧选择翻译范围，中间是开始翻译按钮](docs/home.png)
+> **从旧版升级**　从托盘退出旧程序，保留原来的模型目录。解压新版后运行 `启元翻译.exe`。已有设置自动沿用。详见[更新记录](CHANGELOG.md)。
+
+![启元翻译主界面，左侧选择翻译范围，中间是开始翻译按钮](docs/home.png)
 
 ## 第一次用
 
 需要 Windows 10 2004 或更新的 64 位 Windows。请下载上面的 Windows 压缩包，解压到一个你能写入的文件夹。保留里面的所有文件。
 
 1. **下载一次模型。** 双击 `Download-MT2.cmd`，等它显示成功。大约下载 1.13 GB。以后可以断网使用，不用注册，也不用填密钥。
-2. **打开外文网页。** 双击 `OneKeyScreenTranslate.exe`，点 **开始翻译**。
+2. **打开外文网页。** 双击 `启元翻译.exe`，点 **开始翻译**。
 3. **看完点控制条上的“停止翻译”。** 想核对内容，点“看原文”。中文太长，点“看全文”。
 
 如果下载脚本无法运行，请手动下载 [混元 MT2 文件](https://huggingface.co/tencent/Hy-MT2-1.8B-GGUF/resolve/a0c709d9fac510f2c807aa3af52872340dc37a4a/Hy-MT2-1.8B-Q4_K_M.gguf)，放到解压目录的 `models\hunyuan-engine` 里，保留原文件名。也可以使用 [混元 MT3](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF/resolve/02969629feae5b30a9c084179517a5de188f8862/Hy-MT3-1.8B-Q4_K_M.gguf)，下载后在设置里选“混元 3”。**两款选一款就够了。** 使用自己的服务时可以跳过模型下载。
@@ -26,7 +28,7 @@
 
 从 2.2.1 开始，点主页右下角的 **改快捷键**，点要改的按键，按下新键，再点 **保存**。在主页按 Ctrl + K 也能打开这个设置。单个字母或符号设为快捷键后，打字时按它也会触发翻译。
 
-点主页的 **×** 后，程序在右下角待机。按快捷键可以开始和停止翻译。双击桌面图标或点托盘图标可回到主页，此时会停止正在进行的屏幕翻译。要彻底关闭，请点左下角的 **退出**。窗口较窄时，请点 **更多 → 退出一键屏译**。
+点主页的 **×** 后，程序在右下角待机。按快捷键可以开始和停止翻译。双击桌面图标或点托盘图标可回到主页，此时会停止正在进行的屏幕翻译。要彻底关闭，请点左下角的 **退出**。窗口较窄时，请点 **更多 → 退出启元翻译**。
 
 | 你想做什么 | 操作 | 默认快捷键 |
 | --- | --- | --- |

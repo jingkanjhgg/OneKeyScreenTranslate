@@ -7,10 +7,12 @@ mod hotkeys;
 mod paddle;
 mod paint;
 mod pipeline;
+mod terminal;
 mod translate;
 mod ui;
 mod vision;
 mod web;
+const APP_NAME: &str = "启元翻译";
 type Result<T> = std::result::Result<T, String>;
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -127,7 +129,7 @@ fn main() {
                 MessageBoxW(
                     std::ptr::null_mut(),
                     wide(&reason).as_ptr(),
-                    wide("一键屏译").as_ptr(),
+                    wide(APP_NAME).as_ptr(),
                     MB_ICONERROR | MB_OK,
                 );
             }

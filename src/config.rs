@@ -42,6 +42,7 @@ pub struct Config {
     pub model: String,
     pub gguf: String,
     pub key: String,
+    pub key_error: bool,
     pub glossary: String,
     pub keys: [String; 5],
 }
@@ -55,6 +56,7 @@ impl Default for Config {
             model: String::new(),
             gguf: String::new(),
             key: String::new(),
+            key_error: false,
             glossary: String::new(),
             keys: DEFAULT.map(str::to_string),
         }
@@ -192,7 +194,12 @@ impl Config {
         c.model = read("model");
         c.gguf = get(KEY, "gguf").unwrap_or_default();
         c.glossary = read("glossary");
-        c.key = protect(&read("key"), true).unwrap_or_default();
+        let raw_key = read("key");
+        match protect(&raw_key, true) {
+            Ok(decoded) => c.key = decoded,
+            Err(_) if !raw_key.is_empty() => c.key_error = true,
+            Err(_) => {}
+        }
         // One value makes shortcut changes atomic. Older installs saved separate values.
         if let Some(keys) =
             get(KEY, "shortcuts_v2").and_then(|s| serde_json::from_str::<[String; 5]>(&s).ok())
@@ -219,7 +226,7 @@ impl Config {
         let keys = serde_json::to_string(&self.keys).map_err(|_| "无法保存快捷键")?;
         put("shortcuts_v2", &keys)
     }
-    pub fn save(&self) -> Result<()> {
+    pub fn save(&mut self) -> Result<()> {
         let key = protect(&self.key, false)?;
         for (k, v) in [
             ("key", key.as_str()),
@@ -235,6 +242,7 @@ impl Config {
         ] {
             put(k, v)?
         }
+        self.key_error = false;
         Ok(())
     }
 }

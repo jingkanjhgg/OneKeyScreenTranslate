@@ -3,17 +3,22 @@ use regex::Regex;
 use serde_json::Value;
 use std::sync::LazyLock;
 use std::{
+    collections::HashMap,
     ffi::c_void,
+    io::Read,
     mem::{size_of_val, zeroed},
     net::TcpListener,
     os::windows::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
         process::CommandExt,
     },
-    path::Path,
-    process::{Child, Command, Stdio},
+    path::{Path, PathBuf},
+    process::{Child, ChildStderr, Command, ExitStatus, Stdio},
     ptr::{null, null_mut},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc, Arc, Mutex,
+    },
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -24,6 +29,10 @@ use windows_sys::Win32::{
     System::{JobObjects::*, Threading::CREATE_NO_WINDOW},
 };
 struct Http(*mut c_void);
+// WinHTTP session and connection handles are documented as thread-safe for
+// concurrent WinHttpOpenRequest calls; Drop only runs once the last Arc exits.
+unsafe impl Send for Http {}
+unsafe impl Sync for Http {}
 impl Http {
     fn checked(p: *mut c_void) -> Result<Self> {
         if p.is_null() {
@@ -40,7 +49,14 @@ impl Drop for Http {
         }
     }
 }
+struct HttpClient {
+    conn: Http,
+    _session: Http,
+}
+#[derive(Clone)]
 pub struct Server {
+    closing: Option<Arc<AtomicBool>>,
+    http: Arc<Mutex<Option<Arc<HttpClient>>>>,
     pub model: String,
     token: String,
     host: String,
@@ -89,6 +105,8 @@ impl Server {
             .trim_end_matches('/');
         let base = base.strip_suffix("/chat/completions").unwrap_or(base);
         Ok(Self {
+            closing: None,
+            http: Arc::new(Mutex::new(None)),
             model: cfg.model.trim().into(),
             token: cfg.key.clone(),
             host,
@@ -98,26 +116,55 @@ impl Server {
             direct,
         })
     }
+    pub fn cancel_on_exit(&mut self, closing: Arc<AtomicBool>) {
+        self.closing = Some(closing);
+    }
+    fn chat_request(&self, payload: Value) -> Result<Value> {
+        let Some(closing) = &self.closing else {
+            return self.request(Some(payload));
+        };
+        // Synchronous WinHTTP may still be waiting on a slow service at exit.
+        // Only the request thread owns its HTTP handles. It never borrows OCR
+        // or engine state, so shutdown can safely stop waiting for the reply.
+        let stopped = || closing.load(Ordering::Acquire);
+        if stopped() {
+            return Err("已停止".into());
+        }
+        let server = self.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .spawn(move || {
+                let _ = tx.send(server.request(Some(payload)));
+            })
+            .map_err(|_| "无法启动翻译请求")?;
+        while !stopped() {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(reply) => return reply,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err("翻译请求中断".into()),
+            }
+        }
+        Err("已停止".into())
+    }
     pub fn chat(&self, payload: Value) -> Result<String> {
-        let result = self.request(Some(payload))?;
+        let result = self.chat_request(payload)?;
         if result["choices"][0]["finish_reason"] == "length" {
             return Err("译文过长，请分段翻译。".into());
         }
-        result["choices"][0]["message"]["content"]
+        let content = result["choices"][0]["message"]["content"]
             .as_str()
-            .map(|x| x.trim().to_owned())
-            .ok_or_else(|| "没有收到完整的翻译。".into())
+            .ok_or_else(|| "没有收到完整的翻译。".to_owned())?;
+        strip_think(content)
     }
-    fn request(&self, payload: Option<Value>) -> Result<Value> {
-        unsafe {
-            let health = payload.is_none();
-            let url = if health {
-                "/health".to_string()
-            } else {
-                format!("{}/chat/completions", self.path)
-            };
+    fn client(&self) -> Result<Arc<HttpClient>> {
+        if let Ok(guard) = self.http.lock() {
+            if let Some(existing) = guard.as_ref() {
+                return Ok(Arc::clone(existing));
+            }
+        }
+        let created = unsafe {
             let session = Http::checked(WinHttpOpen(
-                wide(concat!("OneKeyScreenTranslate/", env!("CARGO_PKG_VERSION"))).as_ptr(),
+                wide(concat!("QiyuanTranslate/", env!("CARGO_PKG_VERSION"))).as_ptr(),
                 if self.direct {
                     WINHTTP_ACCESS_TYPE_NO_PROXY
                 } else {
@@ -127,29 +174,59 @@ impl Server {
                 null(),
                 0,
             ))?;
-            let timeout = if health { 500 } else { 20000 };
-            WinHttpSetTimeouts(
-                session.0,
-                3500,
-                if health { 300 } else { 6000 },
-                timeout,
-                timeout,
-            );
             let conn = Http::checked(WinHttpConnect(
                 session.0,
                 wide(&self.host).as_ptr(),
                 self.port,
                 0,
             ))?;
-            let req = Http::checked(WinHttpOpenRequest(
-                conn.0,
+            Arc::new(HttpClient {
+                conn,
+                _session: session,
+            })
+        };
+        if let Ok(mut guard) = self.http.lock() {
+            *guard = Some(Arc::clone(&created));
+        }
+        Ok(created)
+    }
+    fn reset_client(&self) {
+        if let Ok(mut guard) = self.http.lock() {
+            guard.take();
+        }
+    }
+    fn request(&self, payload: Option<Value>) -> Result<Value> {
+        unsafe {
+            let health = payload.is_none();
+            let url = if health {
+                "/health".to_string()
+            } else {
+                format!("{}/chat/completions", self.path)
+            };
+            let client = self.client()?;
+            let timeout = if health { 500 } else { 20000 };
+            let req = match Http::checked(WinHttpOpenRequest(
+                client.conn.0,
                 wide(if health { "GET" } else { "POST" }).as_ptr(),
                 wide(&url).as_ptr(),
                 null(),
                 null(),
                 null(),
                 if self.tls { WINHTTP_FLAG_SECURE } else { 0 },
-            ))?;
+            )) {
+                Ok(r) => r,
+                Err(e) => {
+                    self.reset_client();
+                    return Err(e);
+                }
+            };
+            WinHttpSetTimeouts(
+                req.0,
+                3500,
+                if health { 300 } else { 6000 },
+                timeout,
+                timeout,
+            );
             let no_redirect: u32 = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
             if WinHttpSetOption(
                 req.0,
@@ -180,6 +257,7 @@ impl Server {
             ) == 0
                 || WinHttpReceiveResponse(req.0, null_mut()) == 0
             {
+                self.reset_client();
                 return Err("连接失败，请重试或改用本机翻译。".into());
             }
             let mut code = 0u32;
@@ -204,6 +282,7 @@ impl Server {
             loop {
                 let mut read = 0;
                 if WinHttpReadData(req.0, buf.as_mut_ptr().cast(), 8192, &mut read) == 0 {
+                    self.reset_client();
                     return Err("网络中断".into());
                 }
                 if read == 0 {
@@ -216,6 +295,81 @@ impl Server {
             }
             serde_json::from_slice(&data).map_err(|_| "无法读取翻译结果。".into())
         }
+    }
+}
+fn strip_think(content: &str) -> Result<String> {
+    static CLOSED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is)<think\b[^>]*>.*?</think>").unwrap());
+    static OPEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<think\b[^>]*>.*$").unwrap());
+    let without = CLOSED.replace_all(content, "");
+    let had_open = OPEN.is_match(&without);
+    let cleaned = OPEN.replace_all(&without, "").trim().to_owned();
+    if cleaned.is_empty() && had_open {
+        return Err("模型未输出译文，请关闭思考模式或更换模型。".into());
+    }
+    Ok(cleaned)
+}
+const STDERR_TAIL_BYTES: usize = 4096;
+fn spawn_stderr_tail(mut stderr: ChildStderr) -> Arc<Mutex<Vec<u8>>> {
+    let tail = Arc::new(Mutex::new(Vec::new()));
+    let shared = Arc::clone(&tail);
+    let _ = std::thread::Builder::new().spawn(move || {
+        let mut buf = [0u8; 1024];
+        while let Ok(n) = stderr.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            if let Ok(mut out) = shared.lock() {
+                if n >= STDERR_TAIL_BYTES {
+                    out.clear();
+                    out.extend_from_slice(&buf[n - STDERR_TAIL_BYTES..n]);
+                } else {
+                    let drop_len = (out.len() + n).saturating_sub(STDERR_TAIL_BYTES);
+                    if drop_len > 0 {
+                        out.drain(..drop_len);
+                    }
+                    out.extend_from_slice(&buf[..n]);
+                }
+            }
+        }
+    });
+    tail
+}
+fn diagnose_engine_error(stderr: &str, exited: Option<ExitStatus>) -> String {
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("out of memory")
+        || lower.contains("bad_alloc")
+        || lower.contains("outofdevicememory")
+        || lower.contains("failed to allocate")
+    {
+        return "本机翻译内存或显存不足。请关闭占用较大的程序后重试。".into();
+    }
+    if lower.contains("failed to load model")
+        || lower.contains("invalid gguf")
+        || lower.contains("unknown model architecture")
+        || lower.contains("error loading model")
+    {
+        return "模型文件无法加载或与当前引擎不兼容。请核对模型文件并重试。".into();
+    }
+    if lower.contains("address already in use") || lower.contains("could not bind") {
+        return "本机翻译端口被占用。请重试。".into();
+    }
+    if lower.contains("unknown argument") || lower.contains("error while handling argument") {
+        return "本机翻译引擎参数不兼容。请保留完整程序目录。".into();
+    }
+    if lower.contains("vulkan") && (lower.contains("error") || lower.contains("failed")) {
+        return "显卡加速初始化失败。请更新显卡驱动或稍后重试。".into();
+    }
+    let last_line = stderr
+        .lines()
+        .map(str::trim)
+        .rfind(|l| !l.is_empty() && !l.to_ascii_lowercase().contains("api-key"))
+        .map(|l| l.chars().take(120).collect::<String>());
+    match (exited.and_then(|s| s.code()), last_line) {
+        (Some(code), Some(line)) => format!("本机翻译未能就绪（退出码 {code}）：{line}"),
+        (Some(code), None) => format!("本机翻译未能就绪（退出码 {code}）。请退出后重试。"),
+        (None, Some(line)) => format!("本机翻译未能就绪：{line}"),
+        (None, None) => "本机翻译未能就绪。请退出后重试。".into(),
     }
 }
 pub struct Engine {
@@ -240,38 +394,83 @@ pub fn valid_gguf(file: &str) -> bool {
         && !file.contains(['/', '\\', ':', '"', '<', '>', '|', '?', '*', ','])
         && !file.chars().any(char::is_control)
 }
-// Use the backend's own device numbering. Do not guess Vulkan0 from the
-// desktop adapter: multi-GPU and remote sessions can have a different order.
-fn can_place_embeddings(devices: &str) -> bool {
-    devices.lines().any(|line| {
-        let Some(gpu) = line.trim().strip_prefix("Vulkan0: NVIDIA ") else {
-            return false;
-        };
-        gpu.rsplit_once(", ")
-            .and_then(|(_, free)| free.strip_suffix(" MiB free)"))
-            .and_then(|n| n.parse::<u32>().ok())
-            .is_some_and(|free| free >= 4096)
-    })
+fn recommended_threads(logical_cpus: usize) -> usize {
+    match logical_cpus {
+        0..=2 => logical_cpus.max(1),
+        3..=4 => logical_cpus,
+        5..=8 => logical_cpus - 1,
+        9..=16 => (logical_cpus / 2).max(6),
+        _ => (logical_cpus / 2).clamp(8, 12),
+    }
 }
-fn probe_gpu(dir: &Path, gen: &AtomicU64, id: u64) -> bool {
-    let Ok(mut child) = Command::new(dir.join("llama-server.exe"))
-        .current_dir(dir)
-        .arg("--list-devices")
+// Use the backend's own device numbering. Prefer the discrete GPU with the
+// most free VRAM (even when an integrated GPU occupies Vulkan0).
+fn select_embedding_device(devices: &str) -> Option<String> {
+    let mut best_nvidia: Option<(u32, String)> = None;
+    let mut best_discrete: Option<(u32, String)> = None;
+    for line in devices.lines() {
+        let trimmed = line.trim();
+        let Some((id, rest)) = trimmed.split_once(':') else {
+            continue;
+        };
+        if !id.starts_with("Vulkan") || !id[6..].chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let Some(free) = rest
+            .rsplit_once(", ")
+            .and_then(|(_, s)| s.strip_suffix(" MiB free)"))
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if free < 4096 {
+            continue;
+        }
+        let name = rest.trim().to_ascii_lowercase();
+        let integrated = name.contains("uhd")
+            || name.contains("iris")
+            || name.contains("radeon(tm) graphics")
+            || name.contains("microsoft")
+            || name.contains("llvmpipe")
+            || name.contains("swiftshader");
+        if name.contains("nvidia") {
+            if best_nvidia.as_ref().is_none_or(|(f, _)| free > *f) {
+                best_nvidia = Some((free, id.to_owned()));
+            }
+        } else if !integrated && (name.contains("radeon") || name.contains("arc")) {
+            if best_discrete.as_ref().is_none_or(|(f, _)| free > *f) {
+                best_discrete = Some((free, id.to_owned()));
+            }
+        }
+    }
+    best_nvidia.or(best_discrete).map(|(_, id)| id)
+}
+static GPU_CACHE: LazyLock<Mutex<HashMap<PathBuf, String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+fn probe_output(cmd: &mut Command, gen: &AtomicU64, id: u64) -> Option<String> {
+    if gen.load(Ordering::Relaxed) != id {
+        return None;
+    }
+    let Ok(mut child) = cmd
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
     else {
-        return false;
+        return None;
     };
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(2) && gen.load(Ordering::Relaxed) == id {
         match child.try_wait() {
             Ok(Some(_)) => {
-                return child.wait_with_output().is_ok_and(|o| {
-                    o.status.success() && can_place_embeddings(&String::from_utf8_lossy(&o.stdout))
-                })
+                let Ok(o) = child.wait_with_output() else {
+                    return None;
+                };
+                if !o.status.success() {
+                    return None;
+                }
+                return Some(String::from_utf8_lossy(&o.stdout).into_owned());
             }
             Ok(None) => sleep(Duration::from_millis(15)),
             Err(_) => break,
@@ -279,7 +478,83 @@ fn probe_gpu(dir: &Path, gen: &AtomicU64, id: u64) -> bool {
     }
     let _ = child.kill();
     let _ = child.wait();
-    false
+    None
+}
+fn probe_gpu(dir: &Path, gen: &AtomicU64, id: u64) -> Option<String> {
+    if let Ok(cache) = GPU_CACHE.lock() {
+        if let Some(hit) = cache.get(dir) {
+            return Some(hit.clone());
+        }
+    }
+    let devices = probe_output(
+        Command::new(dir.join("llama-server.exe"))
+            .current_dir(dir)
+            .arg("--list-devices"),
+        gen,
+        id,
+    )?;
+    if let Ok(mut cache) = GPU_CACHE.lock() {
+        cache.insert(dir.to_path_buf(), devices.clone());
+    }
+    Some(devices)
+}
+fn low_vram(report: &str, weight_bytes: u64) -> bool {
+    // A single reading can be mapped unambiguously. Keep automatic placement
+    // on mixed/multi-GPU systems or if the driver cannot supply this metric.
+    let Ok(free_mib) = report.trim().parse::<u64>() else {
+        return false;
+    };
+    free_mib < weight_bytes.div_ceil(1024 * 1024) + 512
+}
+fn single_nvidia(devices: &str, report: &str) -> bool {
+    static SINGLE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:available devices:\s+)?vulkan[0-9]+:[ \t]+nvidia\b[^\r\n]*$").unwrap()
+    });
+    // Missing driver data is OK for a retry, but multiple readings are ambiguous.
+    report.trim().lines().count() <= 1 && SINGLE.is_match(devices.trim())
+}
+fn nvidia_placement(
+    devices: &str,
+    weights: &Path,
+    gen: &AtomicU64,
+    id: u64,
+) -> Option<Placement<'static>> {
+    // On Windows the Vulkan budget may include pageable memory. Check real
+    // headroom only when loading bundled weights, never on the capture path.
+    let devices = devices.to_ascii_lowercase();
+    if !devices.contains("nvidia") || devices.contains("radeon") || devices.contains("arc") {
+        return None;
+    }
+    let system = PathBuf::from(std::env::var_os("SystemRoot")?).join("System32");
+    if !system.is_absolute() {
+        return None;
+    }
+    let free = probe_output(
+        Command::new(system.join("nvidia-smi.exe"))
+            .current_dir(&system)
+            .args(["--query-gpu=memory.free", "--format=csv,noheader,nounits"]),
+        gen,
+        id,
+    )
+    .unwrap_or_default();
+    if low_vram(&free, weights.metadata().ok()?.len()) {
+        return Some(Placement::Cpu);
+    }
+    single_nvidia(&devices, &free).then_some(Placement::AutoNvidia)
+}
+enum Placement<'a> {
+    Default,
+    AutoNvidia,
+    Embeddings(&'a str),
+    Cpu,
+}
+fn retry_on_cpu(placement: Placement<'_>, exited: Option<ExitStatus>, stderr: &str) -> bool {
+    static OOM: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b(?:VK_ERROR_OUT_OF_DEVICE_MEMORY|e?ErrorOutOfDeviceMemory|OutOfDeviceMemoryError)\b").unwrap()
+    });
+    matches!(placement, Placement::AutoNvidia)
+        && exited.is_some_and(|status| !status.success())
+        && OOM.is_match(stderr)
 }
 impl Engine {
     pub fn alive(&mut self) -> bool {
@@ -301,13 +576,30 @@ impl Engine {
         // The app already has a bounded translation cache. Retaining an
         // additional prompt history for independent screen lines wastes RAM.
         let bundled = matches!(model, "Hy-MT2-1.8B" | "Hy-MT3-1.8B");
-        if bundled && probe_gpu(&dir, gen, id) {
-            if let Ok(engine) = Self::start_server(&dir, gen, id, model, &weights, true) {
-                return Ok(engine);
+        let mut placement = Placement::Default;
+        if bundled && std::env::var_os("LLAMA_ARG_DEVICE").is_none() {
+            if let Some(devices) = probe_gpu(&dir, gen, id) {
+                placement = nvidia_placement(&devices, &dir.join(&weights), gen, id)
+                    .unwrap_or(Placement::Default);
+                if matches!(placement, Placement::Cpu) {
+                    return Self::start_server(&dir, gen, id, model, &weights, Placement::Cpu);
+                }
+                if let Some(device) = select_embedding_device(&devices) {
+                    if let Ok(engine) = Self::start_server(
+                        &dir,
+                        gen,
+                        id,
+                        model,
+                        &weights,
+                        Placement::Embeddings(&device),
+                    ) {
+                        return Ok(engine);
+                    }
+                }
             }
         }
         // Retain normal tensor placement for CPU, other GPUs and custom GGUFs.
-        Self::start_server(&dir, gen, id, model, &weights, false)
+        Self::start_server(&dir, gen, id, model, &weights, placement)
     }
     fn start_server(
         dir: &Path,
@@ -315,7 +607,7 @@ impl Engine {
         id: u64,
         model: &str,
         weights: &str,
-        gpu: bool,
+        placement: Placement<'_>,
     ) -> Result<Self> {
         if gen.load(Ordering::Relaxed) != id {
             return Err("已停止".into());
@@ -338,6 +630,8 @@ impl Engine {
         }
         let token = bytes.iter().map(|x| format!("{x:02x}")).collect::<String>();
         let server = Server {
+            closing: None,
+            http: Arc::new(Mutex::new(None)),
             model: model.into(),
             token,
             host: "127.0.0.1".into(),
@@ -347,16 +641,24 @@ impl Engine {
             direct: true,
         };
         let mut cmd = Command::new(dir.join("llama-server.exe"));
-        if gpu {
+        if let Placement::Embeddings(device) = placement {
             // Avoid keeping a second, file-backed copy of all uploaded weights
             // resident on Windows. Leave context and precision unchanged.
             cmd.args([
                 "--load-mode",
                 "none",
                 "--override-tensor",
-                "token_embd.weight=Vulkan0",
+                &format!("token_embd.weight={device}"),
             ]);
+        } else if matches!(placement, Placement::Cpu) {
+            cmd.args(["--device", "none"]);
         }
+        let threads = recommended_threads(
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4),
+        )
+        .to_string();
         let mut child = cmd
             .current_dir(dir)
             .args([
@@ -373,7 +675,7 @@ impl Engine {
                 "--parallel",
                 "4",
                 "--ctx-size",
-                "8192",
+                "6144",
                 "--cache-ram",
                 "0",
                 "--batch-size",
@@ -381,17 +683,22 @@ impl Engine {
                 "--ubatch-size",
                 "256",
                 "--n-gpu-layers",
-                "99",
+                if matches!(placement, Placement::Cpu) {
+                    "0"
+                } else {
+                    "99"
+                },
                 "--threads",
-                "8",
+                &threads,
                 "--no-ui",
             ])
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|_| "未能启动本机翻译。请检查模型目录。")?;
+        let stderr_tail = child.stderr.take().map(spawn_stderr_tail);
         let job = unsafe {
             let j = CreateJobObjectW(null(), null());
             let mut l: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
@@ -431,7 +738,22 @@ impl Engine {
             }
             sleep(Duration::from_millis(120));
         }
-        Err("本机翻译未能就绪。请退出后重试。".into())
+        let exited = e.child.try_wait().ok().flatten();
+        if exited.is_some() {
+            sleep(Duration::from_millis(30));
+        }
+        let detail = stderr_tail
+            .and_then(|buf| {
+                buf.lock()
+                    .ok()
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+            })
+            .unwrap_or_default();
+        if retry_on_cpu(placement, exited, &detail) {
+            drop(e);
+            return Self::start_server(dir, gen, id, model, weights, Placement::Cpu);
+        }
+        Err(diagnose_engine_error(&detail, exited))
     }
 }
 
@@ -439,17 +761,95 @@ impl Engine {
 mod tests {
     use super::*;
     #[test]
+    fn cpu_retry_requires_an_unambiguous_nvidia_device() {
+        let gpu = "Available devices:\r\n  Vulkan0: NVIDIA RTX (8192 MiB, 7100 MiB free)\r\n";
+        assert!(single_nvidia(gpu, ""));
+        assert!(single_nvidia(gpu, "7100\r\n"));
+        assert!(!single_nvidia(gpu, "7100\r\n8200"));
+        for other in ["NVIDIA RTX", "Intel UHD", "AMD Radeon", "Intel Arc"] {
+            assert!(!single_nvidia(&format!("{gpu}  Vulkan1: {other}"), ""));
+        }
+        assert!(!single_nvidia("Vulkan0: Intel UHD", ""));
+        assert!(!single_nvidia("NVIDIA driver loaded", ""));
+    }
+    #[test]
+    fn cpu_retry_requires_a_failed_exit_and_explicit_device_oom() {
+        use std::os::windows::process::ExitStatusExt;
+        let failed = Some(ExitStatus::from_raw(1));
+        let oom = "vk::Device::allocateMemory: ErrorOutOfDeviceMemory";
+        assert!(retry_on_cpu(Placement::AutoNvidia, failed, oom));
+        assert!(retry_on_cpu(
+            Placement::AutoNvidia,
+            failed,
+            "VK_ERROR_OUT_OF_DEVICE_MEMORY"
+        ));
+        for other in [
+            Placement::Default,
+            Placement::Embeddings("Vulkan0"),
+            Placement::Cpu,
+        ] {
+            assert!(!retry_on_cpu(other, failed, oom));
+        }
+        assert!(!retry_on_cpu(Placement::AutoNvidia, None, oom));
+        assert!(!retry_on_cpu(
+            Placement::AutoNvidia,
+            Some(ExitStatus::from_raw(0)),
+            oom
+        ));
+        for error in [
+            "",
+            "Vulkan0: out of memory",
+            "std::bad_alloc",
+            "failed to allocate",
+            "VK_ERROR_OUT_OF_HOST_MEMORY",
+            "cannot open OutOfDeviceMemory.gguf",
+            "invalid GGUF",
+            "address already in use",
+        ] {
+            assert!(!retry_on_cpu(Placement::AutoNvidia, failed, error));
+        }
+    }
+    #[test]
+    fn driver_headroom_is_only_used_for_unambiguous_readings() {
+        let bytes = 1200 * 1024 * 1024;
+        assert!(low_vram(" 484\r\n", bytes));
+        assert!(low_vram("1711", bytes));
+        assert!(!low_vram("1712", bytes));
+        assert!(low_vram("1712", bytes + 1));
+        for report in ["", "N/A", "484\n12000", "0 MiB", "13000"] {
+            assert!(!low_vram(report, bytes));
+        }
+    }
+    #[test]
     fn only_offload_on_supported_devices_with_headroom() {
-        assert!(can_place_embeddings("Available devices:\r\n  Vulkan0: NVIDIA GeForce RTX 4080 (16264 MiB, 15282 MiB free)\r\n"));
+        assert_eq!(
+            select_embedding_device("Available devices:\r\n  Vulkan0: NVIDIA GeForce RTX 4080 (16264 MiB, 15282 MiB free)\r\n").as_deref(),
+            Some("Vulkan0")
+        );
+        assert_eq!(
+            select_embedding_device("  Vulkan0: Intel(R) UHD Graphics 770 (8192 MiB, 7900 MiB free)\n  Vulkan1: NVIDIA GeForce RTX 4060 Laptop GPU (8192 MiB, 7200 MiB free)\n").as_deref(),
+            Some("Vulkan1")
+        );
+        assert_eq!(
+            select_embedding_device(
+                "  Vulkan0: AMD Radeon RX 7800 XT (16384 MiB, 15000 MiB free)\n"
+            )
+            .as_deref(),
+            Some("Vulkan0")
+        );
         for s in [
             "",
             "Vulkan0: NVIDIA test (8192 MiB, 4095 MiB free)",
-            "Vulkan0: Intel Integrated (8192 MiB, 8100 MiB free)",
-            "Vulkan1: NVIDIA RTX (8192 MiB, 8192 MiB free)",
-            "Vulkan0: NVIDIA RTX (unknown)",
+            "Vulkan0: Intel(R) UHD Graphics (8192 MiB, 8100 MiB free)",
+            "Vulkan0: AMD Radeon(TM) Graphics (8192 MiB, 8100 MiB free)",
+            "Vulkan1: NVIDIA RTX (unknown)",
         ] {
-            assert!(!can_place_embeddings(s));
+            assert_eq!(select_embedding_device(s), None, "{s}");
         }
+        assert_eq!(recommended_threads(4), 4);
+        assert_eq!(recommended_threads(8), 7);
+        assert_eq!(recommended_threads(16), 8);
+        assert_eq!(recommended_threads(32), 12);
     }
     use crate::translate;
     use serde_json::json;
@@ -561,6 +961,71 @@ mod tests {
         translate::batch(&server, &cfg, &["Hello".into()]).unwrap();
         let requests = job.join().unwrap();
         assert_eq!(requests[0]["model"], cfg.model);
+    }
+    #[test]
+    fn strip_think_removes_reasoning_and_keeps_answer() {
+        assert_eq!(
+            strip_think("<think>Check [id:0] first</think>\n[{\"id\":0,\"text\":\"你好\"}]")
+                .unwrap(),
+            "[{\"id\":0,\"text\":\"你好\"}]"
+        );
+        assert_eq!(
+            strip_think("<THINK>a</THINK>中文<think>b</think>译文").unwrap(),
+            "中文译文"
+        );
+        assert!(strip_think("<think>still thinking without end").is_err());
+    }
+    #[test]
+    fn diagnose_engine_error_classifies_and_redacts() {
+        assert!(diagnose_engine_error("CUDA/Vulkan out of memory", None).contains("显存不足"));
+        assert!(diagnose_engine_error("failed to load model foo.gguf", None).contains("无法加载"));
+        assert!(diagnose_engine_error("could not bind socket", None).contains("占用"));
+        let msg = diagnose_engine_error("secret --api-key deadbeef\nlast failure detail", None);
+        assert!(!msg.contains("deadbeef"));
+        assert!(msg.contains("last failure detail"));
+    }
+    #[test]
+    fn reuses_keep_alive_connection_across_requests() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let cfg = Config {
+            mode: 2,
+            url: format!("http://{}/v1", listener.local_addr().unwrap()),
+            model: "keepalive-test".into(),
+            ..Config::default()
+        };
+        let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&accepts);
+        let job = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            count.fetch_add(1, Ordering::SeqCst);
+            sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            for reply in ["你好", "世界"] {
+                let mut reader = BufReader::new(sock.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let mut n = 0;
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                        n = v.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; n];
+                reader.read_exact(&mut body).unwrap();
+                let response = json!({"choices":[{"message":{"content":reply}}]}).to_string();
+                write!(sock, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}", response.len(), response).unwrap();
+                sock.flush().unwrap();
+            }
+        });
+        let server = Server::remote(&cfg).unwrap();
+        assert_eq!(server.chat(json!({})).unwrap(), "你好");
+        assert_eq!(server.chat(json!({})).unwrap(), "世界");
+        job.join().unwrap();
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
     }
     #[test]
     fn rejects_insecure_urls() {
