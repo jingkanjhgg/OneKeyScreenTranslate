@@ -1,5 +1,5 @@
 use crate::{
-    config::{Config, DEFAULT, MODES, NAMES},
+    config::{Config, Profile, DEFAULT, NAMES},
     paint::{self, inside, Canvas},
     pipeline::{Message, Task, Work, Worker},
     vision::{Area, Frame, Line},
@@ -40,7 +40,7 @@ const PREPARE_MANUAL: usize = 3;
 
 fn prepare_during_edit(cfg: &Config, length: i32) -> bool {
     let minimum = if cfg.lang == 2 { 8 } else { 16 };
-    cfg.bundled() && cfg.lang <= 2 && (minimum..=16_000).contains(&length)
+    cfg.compact() && cfg.lang <= 2 && (minimum..=16_000).contains(&length)
 }
 use crate::hotkeys::{self, set_keys, BASE};
 const GREY: u32 = 0xeef0f1;
@@ -575,8 +575,9 @@ impl Form {
         SendMessageW(self.item(id), CB_GETCURSEL, 0, 0).max(0) as usize
     }
     unsafe fn remote(&self) {
-        let on = matches!(self.pick(20), 1 | 2);
-        let custom_file = self.pick(20) == 4;
+        let profile = Profile::from_index(self.pick(20));
+        let on = !profile.local();
+        let custom_file = profile == Profile::Gguf;
         for id in [26, 37] {
             ShowWindow(self.item(id), if custom_file { SW_SHOW } else { SW_HIDE });
         }
@@ -585,14 +586,12 @@ impl Form {
         }
         self.set(
             30,
-            if self.pick(20) == 5 {
-                "轻量版需单独下载模型，当前支持兼容的 NVIDIA 显卡。"
-            } else if custom_file {
-                "模型放在 models\\hunyuan-engine，下面只填文件名。"
-            } else if on {
-                "文字会发给所填服务。换地址后请重新填写密钥。"
-            } else {
-                "不用填账号，打开网页后点“开始翻译”就行。"
+            match profile {
+                Profile::Compact => "轻量模型在本机运行，需要兼容的 NVIDIA 显卡。",
+                Profile::Gguf => "模型放在 models\\hunyuan-engine，下面只填文件名。",
+                Profile::Chat | Profile::Translation => {
+                    "文字会发给所填服务。换地址后请重新填写密钥。"
+                }
             },
         );
         let y = if on {
@@ -631,7 +630,7 @@ impl Form {
     unsafe fn config(&self, old: &Config) -> Config {
         let mut c = old.clone();
         if self.page == Page::Settings {
-            c.mode = self.pick(20);
+            c.mode = Profile::from_index(self.pick(20));
             c.lang = self.pick(21);
             c.url = self.get(22).trim().into();
             c.model = self.get(23).trim().into();
@@ -644,6 +643,14 @@ impl Form {
         c
     }
     unsafe fn open(page: Page, c: &Config, source: &str, translated: &str) -> Self {
+        let f = Self::build(page, c, source, translated);
+        show(f.hw);
+        if page == Page::Manual {
+            SetFocus(f.item(73));
+        }
+        f
+    }
+    unsafe fn build(page: Page, c: &Config, source: &str, translated: &str) -> Self {
         let (title, w, h) = match page {
             Page::Settings => ("翻译设置", 552, 492),
             Page::Keys => ("快捷键", 490, 423),
@@ -683,7 +690,12 @@ impl Form {
                 f.label(30, "", (22, 14, 490, 27));
                 f.label(31, "翻译方式", (22, 53, 105, 28));
                 f.label(36, "外文种类", (22, 94, 105, 28));
-                f.choice(20, &MODES, c.mode, (136, 48, 375, 255));
+                f.choice(
+                    20,
+                    &Profile::ALL.map(Profile::label),
+                    c.mode.index(),
+                    (136, 48, 375, 255),
+                );
                 f.choice(21, &NAMES, c.lang, (136, 89, 375, 310));
                 for (i, (name, t)) in [
                     ("接口地址", &c.url),
@@ -776,11 +788,34 @@ impl Form {
                 f.layout();
             }
         }
-        show(hw);
-        if page == Page::Manual {
-            SetFocus(f.item(73));
-        }
         f
+    }
+    // Exercise the real controls without showing a window or reading saved credentials.
+    unsafe fn check_profiles() -> Result<()> {
+        let cfg = Config::default();
+        let form = Self::build(Page::Settings, &cfg, "", "");
+        let combo = form.item(20);
+        if SendMessageW(combo, CB_GETCOUNT, 0, 0) != Profile::ALL.len() as isize
+            || form.config(&cfg).mode != Profile::Compact
+        {
+            return Err("翻译方式列表或默认选项错误".into());
+        }
+        // The parent is intentionally hidden. Check each control's own visibility.
+        let shown = |id| GetWindowLongW(form.item(id), GWL_STYLE) as u32 & WS_VISIBLE != 0;
+        for profile in Profile::ALL {
+            SendMessageW(combo, CB_SETCURSEL, profile.index(), 0);
+            form.remote();
+            if form.get(20) != profile.label()
+                || form.config(&cfg).mode != profile
+                || shown(26) != (profile == Profile::Gguf)
+                || [22, 23, 24, 41]
+                    .iter()
+                    .any(|&id| shown(id) == profile.local())
+            {
+                return Err(format!("翻译设置检查失败：{}", profile.label()));
+            }
+        }
+        Ok(())
     }
     unsafe fn reader_dpi(&mut self, dpi: u32) {
         if !matches!(self.page, Page::Read | Page::Manual) || dpi == 0 {
@@ -917,9 +952,9 @@ impl App {
             4,
         );
         let cfg = if testing {
-            Config::default().installed(root)
+            Config::default()
         } else {
-            Config::load().installed(root)
+            Config::load()
         };
         let status = if !testing && cfg.key_error && !cfg.local() {
             "已保存的联网密钥无法读取，请在设置中重新填写。"
@@ -1871,7 +1906,7 @@ impl App {
             }
             40 | 42 => {
                 let mut cfg = f.config(&self.cfg);
-                if cfg.mode == 4 && !crate::engine::valid_gguf(&cfg.gguf) {
+                if cfg.mode == Profile::Gguf && !crate::engine::valid_gguf(&cfg.gguf) {
                     f.set(30, "请只填 .gguf 文件名，不要填目录。");
                     return;
                 }
@@ -2454,6 +2489,7 @@ pub unsafe fn run(root: &Path, preview: Option<&Path>) -> Result<()> {
         return Err("创建窗口失败".into());
     }
     if let Some(folder) = preview {
+        Form::check_profiles()?;
         let dc = GetDC(null_mut());
         for (w, h) in [(1010, 630), (466, 410), (1300, 820)] {
             let c = Canvas::new(dc, w, h, 1.);
@@ -2787,19 +2823,19 @@ mod tests {
     }
 
     #[test]
-    fn only_bundled_manual_models_can_warm_up_without_the_text() {
+    fn only_compact_can_warm_up_without_the_text() {
         let mut cfg = Config::default();
         assert!(!prepare_during_edit(&cfg, 5));
         assert!(prepare_during_edit(&cfg, 32));
         assert!(!prepare_during_edit(&cfg, 16_001));
         cfg.lang = 2;
-        cfg.mode = 3;
+        cfg.mode = Profile::Compact;
         assert!(prepare_during_edit(&cfg, 9));
-        for mode in [1, 2, 4, 99] {
+        for mode in [Profile::Chat, Profile::Translation, Profile::Gguf] {
             cfg.mode = mode;
             assert!(!prepare_during_edit(&cfg, 120));
         }
-        cfg.mode = 0;
+        cfg.mode = Profile::Compact;
         cfg.lang = 3;
         assert!(!prepare_during_edit(&cfg, 120));
     }

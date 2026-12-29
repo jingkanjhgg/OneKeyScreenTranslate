@@ -154,7 +154,7 @@ impl Compute {
                         i as u32,
                     ));
                 }
-                Err("未找到支持轻量模型的 NVIDIA 显卡，请更新驱动或在设置中选择普通混元 2".into())
+                Err("未找到兼容的 NVIDIA 显卡，请更新驱动或在设置中选择其他翻译方式。".into())
             })();
             let (device, kinds, q) = match result {
                 Ok(ok) => ok,
@@ -387,7 +387,7 @@ impl Compute {
                     let at = (lane * 32 + operand * 8 + j) * 4;
                     if u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) != expected as u32
                     {
-                        return Err("显卡计算布局不兼容，请选择普通混元 2".into());
+                        return Err("显卡计算布局不兼容，请在设置中选择其他翻译方式。".into());
                     }
                 }
             }

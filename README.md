@@ -2,9 +2,9 @@
 
 把电脑屏幕上的外文翻成简体中文，显示在原文所在的位置。适合看新闻、逛国外商店、读外文教程。滚动网页后停一下，程序会继续翻译新内容。
 
-**[下载 Windows 版（v2.3.0）](https://github.com/jingkanjhgg/OneKeyScreenTranslate/releases/download/v2.3.0/QiyuanTranslate-2.3.0-windows-x64.zip)**　·　[发布说明和校验值](https://github.com/jingkanjhgg/OneKeyScreenTranslate/releases)　·　[English](README.en.md)　·　[模型与接口](docs/models.md)　·　[参与开发](CONTRIBUTING.md)
+**[下载 Windows 版（v2.3.1）](https://github.com/jingkanjhgg/OneKeyScreenTranslate/releases/download/v2.3.1/QiyuanTranslate-2.3.1-windows-x64.zip)**　·　[发布说明和校验值](https://github.com/jingkanjhgg/OneKeyScreenTranslate/releases)　·　[English](README.en.md)　·　[模型与接口](docs/models.md)　·　[参与开发](CONTRIBUTING.md)
 
-> **从旧版升级**　从托盘退出旧程序，保留原来的模型目录。解压新版后运行 `启元翻译.exe`。已有设置自动沿用。详见[更新记录](CHANGELOG.md)。
+> **从旧版升级**　从托盘退出旧程序，把新版解压到空文件夹，避免残留旧下载脚本。旧版内置模型设置会自动切换到轻量版。自定义接口与自选 GGUF 的设置会保留，使用自选文件时请单独复制该文件。详见[更新记录](CHANGELOG.md)。
 
 ![启元翻译主界面，左侧选择翻译范围，中间是开始翻译按钮](docs/home.png)
 
@@ -12,11 +12,11 @@
 
 需要 Windows 10 2004 或更新的 64 位 Windows。请下载上面的 Windows 压缩包，解压到一个你能写入的文件夹。保留里面的所有文件。
 
-1. **选择一个模型。** 兼容的 NVIDIA 显卡可双击 `Download-Compact.cmd` 试用轻量版，下载约 462 MB。其他电脑请双击 `Download-MT2.cmd` 安装常规版，下载约 1.13 GB。脚本会核对文件，完成后可断网使用。
+1. **确认显卡兼容。** Windows 包已内置 462 MB 轻量模型，支持的 NVIDIA 显卡可直接离线翻译，无需另下模型。
 2. **打开外文网页。** 双击 `启元翻译.exe`，点 **开始翻译**。
 3. **看完点控制条上的“停止翻译”。** 想核对内容，点“看原文”。中文太长，点“看全文”。
 
-本机只有轻量模型时，默认的混元 2 会自动使用它。若同时安装两种模型，请在设置中选择 **本机轻量（混元 2，462 MB，试用）**。轻量模式需要兼容的 NVIDIA Vulkan 驱动，不会自动转到 CPU。若不兼容，安装并选择常规混元 2。手动下载链接和校验值见[模型说明](docs/models.md)。使用自己的服务可跳过模型下载。
+默认的 **本机轻量（混元 2，462 MB）** 需要兼容的 NVIDIA Vulkan 驱动。设备不兼容时，可在设置中选用自己的 GGUF 文件或翻译服务。程序不会自动切换到 CPU 或将文字发送到外部服务。模型缺失时可运行 `Download-Compact.cmd` 恢复。详见[模型说明](docs/models.md)。
 
 ## 通过远程桌面看译文
 
@@ -47,12 +47,11 @@
 - **手动翻译**　输入一段文字后，程序可以提前加载本机内置模型。点击翻译才会处理输入。未使用的预加载会在空闲后释放。初次启动和大段文字仍需要等待。
 - **连续翻译**　滚动时会重新核对能复用的文字。画面变化太快、字号太小或文字被遮挡时可能漏译。停一下，或用“只翻一块”框选正文。
 
-## 模型由你选
+## 翻译方式
 
 | 方式 | 用法 |
 | --- | --- |
-| 本机轻量 | 运行 `Download-Compact.cmd` 安装混元 2 的 1.25 位量化模型，显存用量随文本长度变化 |
-| 本机混元 | 默认 MT2。也可运行 `Download-MT3.cmd` 后在设置中改选 MT3 |
+| 本机轻量 | 默认使用随包附带的混元 2 轻量模型。显存用量随输入和驱动变化 |
 | 自选本机模型 | 把兼容的 GGUF 翻译模型放进模型目录，在设置里填文件名 |
 | 自定义接口 | 填服务地址、模型名和可选的密钥。可连接本机服务或支持 Chat Completions 的远程服务 |
 

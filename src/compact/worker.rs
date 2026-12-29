@@ -155,7 +155,7 @@ pub struct Local {
 impl Local {
     pub fn load(dir: PathBuf, gen: &AtomicU64, id: u64) -> Result<Arc<Self>> {
         if !dir.join(FILE).is_file() {
-            return Err("缺少混元 2 轻量模型，请先运行 Download-Compact.cmd。".into());
+            return Err("缺少轻量模型，请运行 Download-Compact.cmd 恢复模型。".into());
         }
         let mut child = Command::new(std::env::current_exe().map_err(|_| "未找到程序")?)
             .arg(FLAG)

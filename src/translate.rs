@@ -2371,7 +2371,7 @@ pub fn stream_local(
 }
 pub fn batch(server: &Server, cfg: &Config, inputs: &[String]) -> Result<HashMap<String, String>> {
     let mut out = HashMap::new();
-    if cfg.mode != 1 {
+    if cfg.mode != crate::config::Profile::Chat {
         std::thread::scope(|scope| {
             let jobs: Vec<_> = inputs
                 .iter()
@@ -3397,7 +3397,7 @@ mod tests {
         use std::net::TcpListener;
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let cfg = Config {
-            mode: 1,
+            mode: crate::config::Profile::Chat,
             url: format!("http://{}/v1", listener.local_addr().unwrap()),
             model: "chat-test".into(),
             ..Config::default()

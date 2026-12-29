@@ -177,14 +177,14 @@ impl Worker {
             let _ = self.tx.send(Command::Prepare {
                 id: self.epoch.load(Ordering::Acquire),
                 lang: Some(cfg.lang),
-                model: (!selecting && cfg.bundled()).then(|| cfg.model_name().into()),
+                model: (!selecting && cfg.compact()).then(|| cfg.model_name().into()),
             });
         }
     }
     // Only the name of a bundled model crosses this boundary. No editor
     // contents, credentials, translation requests, or screen capture.
     pub fn prepare_manual(&self, cfg: &Config) {
-        if cfg.bundled() && cfg.lang <= 2 {
+        if cfg.compact() && cfg.lang <= 2 {
             let _ = self.tx.send(Command::Prepare {
                 id: self.epoch.load(Ordering::Acquire),
                 lang: None,
@@ -503,7 +503,7 @@ impl Pipeline {
         let server = if cfg.local() {
             // A replacement text can reuse an in-progress launch. Start
             // only after a cache miss and keep the explicit check separate.
-            if self.engine.is_none() && self.loading.is_none() && cfg.bundled() && !check {
+            if self.engine.is_none() && self.loading.is_none() && cfg.compact() && !check {
                 self.loading = ModelLoad::start(self.root.clone(), cfg.model_name());
             }
             if let Some(load) = self.loading.as_ref() {
@@ -530,7 +530,7 @@ impl Pipeline {
             &mut remote
         };
         server.cancel_on_exit(self.closing.clone());
-        if cfg.bundled() {
+        if cfg.compact() {
             server.bind_local_job(gen.clone(), task.id);
         }
         let cancelled = || gen.load(Ordering::Acquire) != task.id;
@@ -580,7 +580,11 @@ impl Pipeline {
                 return Err(failure.unwrap_or_else(|| "本机翻译未返回结果。".into()));
             }
         } else {
-            for batch in pending.chunks(if cfg.mode == 1 { 12 } else { 4 }) {
+            for batch in pending.chunks(if cfg.mode == crate::config::Profile::Chat {
+                12
+            } else {
+                4
+            }) {
                 if cancelled() {
                     return Ok(String::new());
                 }
@@ -909,7 +913,7 @@ mod tests {
             .iter()
             .all(|p| p.meaning.is_none()));
         cfg.glossary.clear();
-        cfg.mode = 1;
+        cfg.mode = crate::config::Profile::Chat;
         assert!(manual_pieces(&typed_parts(text), &cfg)
             .iter()
             .all(|p| p.meaning.is_none()));
@@ -966,7 +970,7 @@ mod tests {
         cfg.glossary = "open=营业".into();
         assert_eq!(ready_manual("Open", &cfg), None);
         cfg.glossary.clear();
-        cfg.mode = 1;
+        cfg.mode = crate::config::Profile::Chat;
         assert_eq!(ready_manual(s, &cfg), None);
     }
     #[test]
@@ -1133,9 +1137,9 @@ mod tests {
             assert_eq!(translate::screen_source(text, &cfg), text);
         }
         let text = rows[0].text.as_str();
-        cfg.mode = 1;
+        cfg.mode = crate::config::Profile::Chat;
         assert_eq!(translate::screen_source(text, &cfg), text);
-        cfg.mode = 0;
+        cfg.mode = crate::config::Profile::Compact;
         cfg.lang = 2;
         assert_eq!(translate::screen_source(text, &cfg), text);
         cfg.lang = 0;
@@ -1307,7 +1311,7 @@ mod tests {
         use std::time::Duration;
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let config = Config {
-            mode: 1,
+            mode: crate::config::Profile::Chat,
             url: format!("http://{}/v1", listener.local_addr().unwrap()),
             model: "test".into(),
             ..Config::default()
@@ -1357,7 +1361,7 @@ mod tests {
         use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let config = Config {
-            mode: 1,
+            mode: crate::config::Profile::Chat,
             url: format!("http://{}/v1", listener.local_addr().unwrap()),
             model: "test".into(),
             ..Config::default()

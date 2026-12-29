@@ -304,7 +304,9 @@ pub fn worker(m: &mut Model, rx: Receiver<Option<Req>>) {
                     l.path.clear();
                     forced.push_back(l);
                 } else {
-                    l.send(Err("轻量模式计算失败，请分段或切换普通混元 2。".into()))
+                    l.send(Err(
+                        "轻量模式计算失败，请分段翻译或在设置中选择其他翻译方式。".into(),
+                    ))
                 }
             }
             if !recoverable {

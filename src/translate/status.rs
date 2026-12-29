@@ -610,7 +610,7 @@ mod tests {
         cfg.glossary = "1 file selected=自定义".into();
         assert_eq!(known("1 file selected", &cfg).as_deref(), Some("自定义"));
         cfg.glossary.clear();
-        cfg.mode = 1;
+        cfg.mode = crate::config::Profile::Chat;
         assert_eq!(known("1 file selected", &cfg), None);
     }
 }

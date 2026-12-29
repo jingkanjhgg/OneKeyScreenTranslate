@@ -3,7 +3,6 @@ use regex::Regex;
 use serde_json::Value;
 use std::sync::LazyLock;
 use std::{
-    collections::HashMap,
     ffi::c_void,
     io::Read,
     mem::{size_of_val, zeroed},
@@ -12,7 +11,7 @@ use std::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
         process::CommandExt,
     },
-    path::{Path, PathBuf},
+    path::Path,
     process::{Child, ChildStderr, Command, ExitStatus, Stdio},
     ptr::{null, null_mut},
     sync::{
@@ -554,171 +553,10 @@ fn recommended_threads(logical_cpus: usize) -> usize {
         _ => (logical_cpus / 2).clamp(8, 12),
     }
 }
-// Use the backend's own device numbering. Prefer the discrete GPU with the
-// most free VRAM (even when an integrated GPU occupies Vulkan0).
-fn select_embedding_device(devices: &str) -> Option<String> {
-    let mut best_nvidia: Option<(u32, String)> = None;
-    let mut best_discrete: Option<(u32, String)> = None;
-    for line in devices.lines() {
-        let trimmed = line.trim();
-        let Some((id, rest)) = trimmed.split_once(':') else {
-            continue;
-        };
-        if !id.starts_with("Vulkan") || !id[6..].chars().all(|c| c.is_ascii_digit()) {
-            continue;
-        }
-        let Some(free) = rest
-            .rsplit_once(", ")
-            .and_then(|(_, s)| s.strip_suffix(" MiB free)"))
-            .and_then(|n| n.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        if free < 4096 {
-            continue;
-        }
-        let name = rest.trim().to_ascii_lowercase();
-        let integrated = name.contains("uhd")
-            || name.contains("iris")
-            || name.contains("radeon(tm) graphics")
-            || name.contains("microsoft")
-            || name.contains("llvmpipe")
-            || name.contains("swiftshader");
-        if name.contains("nvidia") {
-            if best_nvidia.as_ref().is_none_or(|(f, _)| free > *f) {
-                best_nvidia = Some((free, id.to_owned()));
-            }
-        } else if !integrated && (name.contains("radeon") || name.contains("arc")) {
-            if best_discrete.as_ref().is_none_or(|(f, _)| free > *f) {
-                best_discrete = Some((free, id.to_owned()));
-            }
-        }
-    }
-    best_nvidia.or(best_discrete).map(|(_, id)| id)
-}
-static GPU_CACHE: LazyLock<Mutex<HashMap<PathBuf, String>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-fn probe_output(cmd: &mut Command, gen: &AtomicU64, id: u64) -> Option<String> {
-    if gen.load(Ordering::Relaxed) != id {
-        return None;
-    }
-    let Ok(mut child) = cmd
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return None;
-    };
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(2) && gen.load(Ordering::Relaxed) == id {
-        match child.try_wait() {
-            Ok(Some(_)) => {
-                let Ok(o) = child.wait_with_output() else {
-                    return None;
-                };
-                if !o.status.success() {
-                    return None;
-                }
-                return Some(String::from_utf8_lossy(&o.stdout).into_owned());
-            }
-            Ok(None) => sleep(Duration::from_millis(15)),
-            Err(_) => break,
-        }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    None
-}
-fn probe_gpu(dir: &Path, gen: &AtomicU64, id: u64) -> Option<String> {
-    if let Ok(cache) = GPU_CACHE.lock() {
-        if let Some(hit) = cache.get(dir) {
-            return Some(hit.clone());
-        }
-    }
-    let devices = probe_output(
-        Command::new(dir.join("llama-server.exe"))
-            .current_dir(dir)
-            .arg("--list-devices"),
-        gen,
-        id,
-    )?;
-    if let Ok(mut cache) = GPU_CACHE.lock() {
-        cache.insert(dir.to_path_buf(), devices.clone());
-    }
-    Some(devices)
-}
-fn low_vram(report: &str, weight_bytes: u64) -> bool {
-    // A single reading can be mapped unambiguously. Keep automatic placement
-    // on mixed/multi-GPU systems or if the driver cannot supply this metric.
-    let Ok(free_mib) = report.trim().parse::<u64>() else {
-        return false;
-    };
-    free_mib < weight_bytes.div_ceil(1024 * 1024) + 512
-}
-fn single_nvidia(devices: &str, report: &str) -> bool {
-    static SINGLE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)^(?:available devices:\s+)?vulkan[0-9]+:[ \t]+nvidia\b[^\r\n]*$").unwrap()
-    });
-    // Missing driver data is OK for a retry, but multiple readings are ambiguous.
-    report.trim().lines().count() <= 1 && SINGLE.is_match(devices.trim())
-}
 const DEFAULT_SLOTS: usize = 4;
 const CONTEXT_PER_SLOT: usize = 1536;
 
-fn driver_memory(gen: &AtomicU64, id: u64) -> Option<String> {
-    let system = PathBuf::from(std::env::var_os("SystemRoot")?).join("System32");
-    let smi = system.join("nvidia-smi.exe");
-    if !system.is_absolute() || !smi.is_file() {
-        return None;
-    }
-    probe_output(
-        Command::new(smi)
-            .current_dir(&system)
-            .args(["--query-gpu=memory.free", "--format=csv,noheader,nounits"]),
-        gen,
-        id,
-    )
-}
-fn nvidia_placement(devices: &str, weights: &Path, free: &str) -> Option<Placement<'static>> {
-    let devices = devices.to_ascii_lowercase();
-    if !devices.contains("nvidia") || devices.contains("radeon") || devices.contains("arc") {
-        return None;
-    }
-    if low_vram(free, weights.metadata().ok()?.len()) {
-        return Some(Placement::Cpu);
-    }
-    single_nvidia(&devices, free).then_some(Placement::AutoNvidia)
-}
-
-// Only bundled 1.8B models on a single identified NVIDIA device qualify.
-// Ignore the cached Vulkan budget, which can include pageable memory.
-fn batch_slots(free: &str, cpus: usize) -> usize {
-    match (free.trim().parse::<u32>(), cpus) {
-        (Ok(12288..), 24..) => 24,
-        (Ok(10240..), 16..) => 16,
-        (Ok(8192..), 8..) => 8,
-        _ => DEFAULT_SLOTS,
-    }
-}
-enum Placement<'a> {
-    Default,
-    AutoNvidia,
-    Embeddings(&'a str, usize),
-    Cpu,
-}
-fn retry_on_cpu(placement: Placement<'_>, exited: Option<ExitStatus>, stderr: &str) -> bool {
-    static OOM: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\b(?:VK_ERROR_OUT_OF_DEVICE_MEMORY|e?ErrorOutOfDeviceMemory|OutOfDeviceMemoryError)\b").unwrap()
-    });
-    matches!(placement, Placement::AutoNvidia)
-        && exited.is_some_and(|status| !status.success())
-        && OOM.is_match(stderr)
-}
 impl Engine {
-    // Cache device enumeration only. Check the current memory budget later
-    // when we actually load weights. This never starts an inference server.
     pub fn alive(&mut self) -> bool {
         match &mut self.process {
             Some(process) => matches!(process.child.try_wait(), Ok(None)),
@@ -730,12 +568,7 @@ impl Engine {
         }
     }
     pub fn launch(root: &Path, gen: &AtomicU64, id: u64) -> Result<Self> {
-        Self::launch_model(
-            root,
-            gen,
-            id,
-            Config::default().installed(root).model_name(),
-        )
+        Self::launch_model(root, gen, id, crate::compact::NAME)
     }
     pub fn launch_model(root: &Path, gen: &AtomicU64, id: u64, model: &str) -> Result<Self> {
         let dir = root.join("models").join("hunyuan-engine");
@@ -762,90 +595,16 @@ impl Engine {
                 },
             });
         }
-        let weights = match model {
-            "Hy-MT2-1.8B" | "Hy-MT3-1.8B" => format!("{model}-Q4_K_M.gguf"),
-            file if valid_gguf(file) => file.to_owned(),
-            _ => return Err("请填写模型文件名，包含 .gguf 后缀。".into()),
-        };
-        if !dir.join(&weights).is_file() {
-            return Err("缺少模型。请运行下载脚本，或在设置里选择其他模型。".into());
+        // Only an explicit custom GGUF filename may start llama-server.
+        if !valid_gguf(model) {
+            return Err("请填写模型文件名，包含 .gguf 后缀。".into());
         }
-        // The app already has a bounded translation cache. Retaining an
-        // additional prompt history for independent screen lines wastes RAM.
-        let bundled = matches!(model, "Hy-MT2-1.8B" | "Hy-MT3-1.8B");
-        let mut placement = Placement::Default;
-        if bundled && std::env::var_os("LLAMA_ARG_DEVICE").is_none() {
-            // Device enumeration and querying the current driver budget are
-            // independent. Do both off the UI thread and only at model load.
-            let (devices, free) = std::thread::scope(|scope| {
-                let query =
-                    std::thread::Builder::new().spawn_scoped(scope, || driver_memory(gen, id));
-                let devices = probe_gpu(&dir, gen, id);
-                let free = match query {
-                    Ok(job) => job.join().unwrap_or_default(),
-                    Err(_) => driver_memory(gen, id),
-                };
-                (devices, free.unwrap_or_default())
-            });
-            if let Some(devices) = devices {
-                placement = nvidia_placement(&devices, &dir.join(&weights), &free)
-                    .unwrap_or(Placement::Default);
-                if matches!(placement, Placement::Cpu) {
-                    return Self::start_server(&dir, gen, id, model, &weights, Placement::Cpu);
-                }
-                if let Some(device) = select_embedding_device(&devices) {
-                    if matches!(placement, Placement::AutoNvidia)
-                        && [
-                            "LLAMA_ARG_KV_UNIFIED",
-                            "LLAMA_ARG_KV_UNIFIED_PER_SLOT",
-                            "LLAMA_ARG_N_PARALLEL",
-                        ]
-                        .iter()
-                        .all(|k| std::env::var_os(k).is_none())
-                    {
-                        let slots = batch_slots(
-                            &free,
-                            std::thread::available_parallelism().map_or(1, usize::from),
-                        );
-                        // Older bundled servers may lack unified KV support.
-                        // Retry with the original arguments on any failure.
-                        if slots > DEFAULT_SLOTS {
-                            if let Ok(engine) = Self::start_server(
-                                &dir,
-                                gen,
-                                id,
-                                model,
-                                &weights,
-                                Placement::Embeddings(&device, slots),
-                            ) {
-                                return Ok(engine);
-                            }
-                        }
-                    }
-                    if let Ok(engine) = Self::start_server(
-                        &dir,
-                        gen,
-                        id,
-                        model,
-                        &weights,
-                        Placement::Embeddings(&device, DEFAULT_SLOTS),
-                    ) {
-                        return Ok(engine);
-                    }
-                }
-            }
+        if !dir.join(model).is_file() {
+            return Err("找不到自选 GGUF 文件，请检查文件名和模型目录。".into());
         }
-        // Retain normal tensor placement for CPU, other GPUs and custom GGUFs.
-        Self::start_server(&dir, gen, id, model, &weights, placement)
+        Self::start_server(&dir, gen, id, model)
     }
-    fn start_server(
-        dir: &Path,
-        gen: &AtomicU64,
-        id: u64,
-        model: &str,
-        weights: &str,
-        placement: Placement<'_>,
-    ) -> Result<Self> {
+    fn start_server(dir: &Path, gen: &AtomicU64, id: u64, model: &str) -> Result<Self> {
         if gen.load(Ordering::Relaxed) != id {
             return Err("已停止".into());
         }
@@ -866,10 +625,7 @@ impl Engine {
             return Err("本机服务初始化失败。".into());
         }
         let token = bytes.iter().map(|x| format!("{x:02x}")).collect::<String>();
-        let slots = match placement {
-            Placement::Embeddings(_, capacity) => capacity,
-            _ => DEFAULT_SLOTS,
-        };
+        let slots = DEFAULT_SLOTS;
         let server = Server {
             compact: None,
             closing: None,
@@ -885,25 +641,6 @@ impl Engine {
             direct: true,
         };
         let mut cmd = Command::new(dir.join("llama-server.exe"));
-        if let Placement::Embeddings(device, _) = placement {
-            // Avoid keeping a second, file-backed copy of all uploaded weights
-            // resident on Windows. Leave context and precision unchanged.
-            cmd.args([
-                "--load-mode",
-                "none",
-                "--override-tensor",
-                &format!("token_embd.weight={device}"),
-            ]);
-        } else if matches!(placement, Placement::Cpu) {
-            cmd.args(["--device", "none"]);
-        }
-        if slots > DEFAULT_SLOTS {
-            cmd.args([
-                "--kv-unified",
-                "--kv-unified-per-slot",
-                &CONTEXT_PER_SLOT.to_string(),
-            ]);
-        }
         let threads = recommended_threads(
             std::thread::available_parallelism()
                 .map(|n| n.get())
@@ -917,7 +654,7 @@ impl Engine {
             .env("OMP_THREAD_LIMIT", &threads)
             .args([
                 "--model",
-                weights,
+                model,
                 "--alias",
                 model,
                 "--host",
@@ -937,11 +674,7 @@ impl Engine {
                 "--ubatch-size",
                 "256",
                 "--n-gpu-layers",
-                if matches!(placement, Placement::Cpu) {
-                    "0"
-                } else {
-                    "99"
-                },
+                "99",
                 "--threads",
                 &threads,
                 "--no-ui",
@@ -967,8 +700,7 @@ impl Engine {
                     return Ok(e);
                 }
             }
-            // Bundled models normally become ready within the first few
-            // seconds. Back off for slow disks and large custom models.
+            // Back off for slow disks and large custom models.
             let delay = if start.elapsed() < Duration::from_secs(2) {
                 20
             } else {
@@ -990,10 +722,6 @@ impl Engine {
                     .map(|b| String::from_utf8_lossy(&b).into_owned())
             })
             .unwrap_or_default();
-        if retry_on_cpu(placement, exited, &detail) {
-            drop(e);
-            return Self::start_server(dir, gen, id, model, weights, Placement::Cpu);
-        }
         Err(diagnose_engine_error(&detail, exited))
     }
 }
@@ -1054,77 +782,36 @@ mod tests {
         assert_eq!(first.chat(serde_json::json!({})).unwrap_err(), "已停止");
     }
     #[test]
-    fn cpu_retry_requires_an_unambiguous_nvidia_device() {
-        let gpu = "Available devices:\r\n  Vulkan0: NVIDIA RTX (8192 MiB, 7100 MiB free)\r\n";
-        assert!(single_nvidia(gpu, ""));
-        assert!(single_nvidia(gpu, "7100\r\n"));
-        assert!(!single_nvidia(gpu, "7100\r\n8200"));
-        for other in ["NVIDIA RTX", "Intel UHD", "AMD Radeon", "Intel Arc"] {
-            assert!(!single_nvidia(&format!("{gpu}  Vulkan1: {other}"), ""));
-        }
-        assert!(!single_nvidia("Vulkan0: Intel UHD", ""));
-        assert!(!single_nvidia("NVIDIA driver loaded", ""));
+    fn compact_is_the_only_implicit_local_model() {
+        let root = std::env::temp_dir().join(format!("qiyuan-absent-{}", std::process::id()));
+        assert!(!root.exists());
+        let gen = AtomicU64::new(1);
+        let missing = Engine::launch(&root, &gen, 1).err().unwrap();
+        assert!(missing.contains("Download-Compact.cmd"));
+        let named = Engine::launch_model(&root, &gen, 1, crate::compact::FILE)
+            .err()
+            .unwrap();
+        assert_eq!(named, missing);
+        let custom = Engine::launch_model(&root, &gen, 1, "user-choice.gguf")
+            .err()
+            .unwrap();
+        assert!(custom.contains("自选 GGUF"));
+        assert!(!custom.contains("Download-"));
     }
+
     #[test]
-    fn cpu_retry_requires_a_failed_exit_and_explicit_device_oom() {
-        use std::os::windows::process::ExitStatusExt;
-        let failed = Some(ExitStatus::from_raw(1));
-        let oom = "vk::Device::allocateMemory: ErrorOutOfDeviceMemory";
-        assert!(retry_on_cpu(Placement::AutoNvidia, failed, oom));
-        assert!(retry_on_cpu(
-            Placement::AutoNvidia,
-            failed,
-            "VK_ERROR_OUT_OF_DEVICE_MEMORY"
-        ));
-        for other in [
-            Placement::Default,
-            Placement::Embeddings("Vulkan0", DEFAULT_SLOTS),
-            Placement::Cpu,
-        ] {
-            assert!(!retry_on_cpu(other, failed, oom));
-        }
-        assert!(!retry_on_cpu(Placement::AutoNvidia, None, oom));
-        assert!(!retry_on_cpu(
-            Placement::AutoNvidia,
-            Some(ExitStatus::from_raw(0)),
-            oom
-        ));
-        for error in [
-            "",
-            "Vulkan0: out of memory",
-            "std::bad_alloc",
-            "failed to allocate",
-            "VK_ERROR_OUT_OF_HOST_MEMORY",
-            "cannot open OutOfDeviceMemory.gguf",
-            "invalid GGUF",
-            "address already in use",
-        ] {
-            assert!(!retry_on_cpu(Placement::AutoNvidia, failed, error));
+    fn implicit_aliases_cannot_be_used_as_custom_gguf_paths() {
+        let gen = AtomicU64::new(1);
+        for model in ["model-alias", "vendor/small.gguf", "", "../outside.gguf"] {
+            let error = Engine::launch_model(Path::new("."), &gen, 1, model)
+                .err()
+                .unwrap();
+            assert!(error.contains(".gguf 后缀"), "{model}");
         }
     }
+
     #[test]
-    fn driver_headroom_is_only_used_for_unambiguous_readings() {
-        let bytes = 1200 * 1024 * 1024;
-        assert!(low_vram(" 484\r\n", bytes));
-        assert!(low_vram("1711", bytes));
-        assert!(!low_vram("1712", bytes));
-        assert!(low_vram("1712", bytes + 1));
-        for report in ["", "N/A", "484\n12000", "0 MiB", "13000"] {
-            assert!(!low_vram(report, bytes));
-        }
-    }
-    #[test]
-    fn extra_slots_require_driver_headroom_and_cpu_capacity() {
-        for report in ["", "N/A", "12288\n14000", "16384 MiB", "8191", "-1"] {
-            assert_eq!(batch_slots(report, 32), 4);
-        }
-        assert_eq!(batch_slots("8192", 7), 4);
-        assert_eq!(batch_slots("8192", 8), 8);
-        assert_eq!(batch_slots("13100", 12), 8);
-        assert_eq!(batch_slots(" 10240\r\n", 16), 16);
-        assert_eq!(batch_slots("12287", 32), 16);
-        assert_eq!(batch_slots("12288", 24), 24);
-        assert_eq!(batch_slots("32000", 64), 24);
+    fn remote_connections_use_default_slot_count() {
         let remote = Config {
             url: "https://example.com/v1".into(),
             model: "remote".into(),
@@ -1133,31 +820,7 @@ mod tests {
         assert_eq!(Server::remote(&remote).unwrap().slots, DEFAULT_SLOTS);
     }
     #[test]
-    fn only_offload_on_supported_devices_with_headroom() {
-        assert_eq!(
-            select_embedding_device("Available devices:\r\n  Vulkan0: NVIDIA GeForce RTX 4080 (16264 MiB, 15282 MiB free)\r\n").as_deref(),
-            Some("Vulkan0")
-        );
-        assert_eq!(
-            select_embedding_device("  Vulkan0: Intel(R) UHD Graphics 770 (8192 MiB, 7900 MiB free)\n  Vulkan1: NVIDIA GeForce RTX 4060 Laptop GPU (8192 MiB, 7200 MiB free)\n").as_deref(),
-            Some("Vulkan1")
-        );
-        assert_eq!(
-            select_embedding_device(
-                "  Vulkan0: AMD Radeon RX 7800 XT (16384 MiB, 15000 MiB free)\n"
-            )
-            .as_deref(),
-            Some("Vulkan0")
-        );
-        for s in [
-            "",
-            "Vulkan0: NVIDIA test (8192 MiB, 4095 MiB free)",
-            "Vulkan0: Intel(R) UHD Graphics (8192 MiB, 8100 MiB free)",
-            "Vulkan0: AMD Radeon(TM) Graphics (8192 MiB, 8100 MiB free)",
-            "Vulkan1: NVIDIA RTX (unknown)",
-        ] {
-            assert_eq!(select_embedding_device(s), None, "{s}");
-        }
+    fn custom_gguf_limits_cpu_threads() {
         assert_eq!(recommended_threads(4), 4);
         assert_eq!(recommended_threads(8), 7);
         assert_eq!(recommended_threads(16), 8);
@@ -1169,7 +832,7 @@ mod tests {
     fn fixture(replies: Vec<(u16, String)>) -> (Config, std::thread::JoinHandle<Vec<Value>>) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let cfg = Config {
-            mode: 1,
+            mode: crate::config::Profile::Chat,
             url: format!("http://{}/v1", listener.local_addr().unwrap()),
             model: "fixture".into(),
             ..Config::default()
@@ -1236,7 +899,7 @@ mod tests {
     #[test]
     fn test_hy_server() {
         let (mut config, job) = fixture(vec![(200, "请打开网页。".into())]);
-        config.mode = 2;
+        config.mode = crate::config::Profile::Translation;
         let r = translate::batch(
             &Server::remote(&config).unwrap(),
             &config,
@@ -1267,7 +930,7 @@ mod tests {
         let (mut cfg, job) = fixture(vec![(200, "你好".into())]);
         cfg.url.push_str("/chat/completions/");
         cfg.model = "my-team/translator:8b".into();
-        cfg.mode = 2;
+        cfg.mode = crate::config::Profile::Translation;
         let server = Server::remote(&cfg).unwrap();
         assert!(server.direct && server.token.is_empty());
         translate::batch(&server, &cfg, &["Hello".into()]).unwrap();
@@ -1300,7 +963,7 @@ mod tests {
     fn reuses_keep_alive_connection_across_requests() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let cfg = Config {
-            mode: 2,
+            mode: crate::config::Profile::Translation,
             url: format!("http://{}/v1", listener.local_addr().unwrap()),
             model: "keepalive-test".into(),
             ..Config::default()

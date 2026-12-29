@@ -39,11 +39,7 @@ impl Default for Memory {
     }
 }
 pub fn bucket_id(cfg: &crate::config::Config) -> String {
-    let model = if cfg.local() {
-        cfg.model_name()
-    } else {
-        cfg.model.trim()
-    };
+    let model = cfg.model_name();
     let mut endpoint = cfg.url.trim().trim_end_matches('/').to_owned();
     // In scheme://host[:port]/path the path is case-sensitive.
     let path = endpoint
@@ -55,7 +51,7 @@ pub fn bucket_id(cfg: &crate::config::Config) -> String {
     let mut h2 = 0x84222325cbf29ce4u64;
     for part in [
         VALIDATION_REVISION,
-        &cfg.mode.to_string(),
+        cfg.mode.cache_id(),
         &cfg.lang.to_string(),
         model,
         &endpoint,
@@ -243,7 +239,10 @@ mod tests {
             bucket_id(&Config::default()),
             "fd02aca3d94f58238543beea4f02e24a"
         );
-        for mode in [1, 2] {
+        for mode in [
+            crate::config::Profile::Chat,
+            crate::config::Profile::Translation,
+        ] {
             let mut cfg = Config {
                 mode,
                 url: "https://Example.org/Team/v1/".into(),
