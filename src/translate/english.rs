@@ -2,26 +2,287 @@ use super::word_at;
 use regex::Regex;
 use std::sync::LazyLock;
 
+const SMALL_WORDS: [&str; 12] = [
+    "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven",
+    "twelve",
+];
+const SMALL_CN: [&str; 12] = [
+    "一", "二", "三", "四", "五", "六", "七", "八", "九", "十", "十一", "十二",
+];
+// “以下” can include the boundary. Only disambiguate a single age
+// already tied to an exclusive term. Leave other numbers and user
+// translations untouched; the normal validator still checks the result.
+pub(super) fn strict_age(mut answer: String, refs: &[(String, String)]) -> String {
+    if !answer.contains("岁以下") || answer.contains(['含', '括']) {
+        return answer;
+    }
+    for (key, term) in refs {
+        let Some(n) = key.strip_prefix("under ") else {
+            continue;
+        };
+        if n.is_empty()
+            || n.len() > 2
+            || !n.bytes().all(|b| b.is_ascii_digit())
+            || term != &format!("未满{n}岁")
+            || answer.contains(term)
+        {
+            continue;
+        }
+        let spelling = format!("{n}岁以下");
+        let Some((prefix, _)) = answer.split_once(&spelling) else {
+            continue;
+        };
+        if prefix.ends_with(|c: char| c.is_ascii_digit() || matches!(c, '.' | '至' | '-' | '–'))
+            || answer.matches("岁以下").count() != 1
+        {
+            continue;
+        }
+        answer.replace_range(prefix.len()..prefix.len() + spelling.len(), term);
+    }
+    answer
+}
+fn number(s: &str) -> Option<&str> {
+    if s.len() <= 2
+        && s.as_bytes().first() != Some(&b'0')
+        && s.bytes().all(|v| v.is_ascii_digit())
+        && !s.is_empty()
+    {
+        return Some(s);
+    }
+    SMALL_WORDS
+        .iter()
+        .position(|&v| v == s)
+        .map(|i| SMALL_CN[i])
+}
+
+// Restrict the exception to an unambiguous morning-to-noon range.
+// Other quantities in the sentence still pass the regular value check.
+pub(super) fn until_noon(source: &str, target: &str) -> Option<Result<String, ()>> {
+    static RANGE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\bfrom (one|two|three|four|five|six|seven|eight|nine|ten|eleven) (?:until|to|till) noon\b").unwrap()
+    });
+    static CN_RANGE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(上午|早上|早晨|清晨|凌晨|下午|晚上|夜间|中午)?[ \t]*",
+            r"(1[01]|0?[1-9]|十一|[一二两三四五六七八九十])(?:点|时|:00)\s*",
+            r"(?:至|到|[-—~～])\s*(?:中午|正午)(?:[ \t]*(?:12|十二)(?:点|时|:00))?"
+        ))
+        .unwrap()
+    });
+    let mut ranges = RANGE.captures_iter(source).peekable();
+    ranges.peek()?;
+    let mut rest = String::new();
+    let mut end = 0;
+    let mut spans = CN_RANGE.captures_iter(target);
+    for range in ranges {
+        let Some(found) = spans.next() else {
+            return Some(Err(()));
+        };
+        let m = found.get(0).unwrap();
+        let prefix = &target[..m.start()];
+        let hour = &found[2];
+        let actual = if hour == "两" {
+            "二"
+        } else {
+            hour.parse::<usize>()
+                .ok()
+                .and_then(|h| SMALL_CN.get(h.saturating_sub(1)).copied())
+                .unwrap_or(hour)
+        };
+        if Some(actual) != number(&range[1].to_ascii_lowercase())
+            || found
+                .get(1)
+                .is_some_and(|v| matches!(v.as_str(), "下午" | "晚上" | "夜间" | "中午"))
+            || prefix
+                .trim_end()
+                .ends_with(|c: char| c.is_ascii_digit() || matches!(c, '十' | '晚' | '午'))
+            || target[m.end()..]
+                .trim_start()
+                .starts_with(|c: char| c.is_ascii_digit() || matches!(c, ':' | '半' | '十'))
+        {
+            return Some(Err(()));
+        }
+        rest.push_str(&target[end..m.start()]);
+        end = m.end();
+    }
+    if spans.next().is_some() {
+        return Some(Err(()));
+    }
+    rest.push_str(&target[end..]);
+    Some(Ok(rest))
+}
+
+// "Two minutes too late to catch" means the passenger missed the service.
+// Preserve both the duration and that negative outcome. Only accept a
+// complete clause, with no unaccounted conditions, names or extra stops.
+pub(super) fn missed_departure(s: &str) -> Option<String> {
+    if !s.contains(" too late to ") && !s.contains(" missed ") {
+        return None;
+    }
+    static TRIP: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+        r"^(i|we|you|he|she|they) (?:(?:was|were) (?:just |only )?([a-z]+|[0-9]{1,3}) (seconds?|minutes?|hours?) too late to (?:catch|board|make)|missed) ",
+        r"the (first |last |next )?(bus|train|ferry|flight|subway|tram|shuttle|coach)",
+        r"(?: by (?:just |only )?([a-z]+|[0-9]{1,3}) (seconds?|minutes?|hours?))?([.!]?)$"
+    )).unwrap()
+    });
+    let c = TRIP.captures(s)?;
+    let (n, u) = match (c.get(2), c.get(6)) {
+        (Some(n), None) => (n.as_str(), &c[3]),
+        (None, Some(n)) => (n.as_str(), &c[7]),
+        _ => return None,
+    };
+    let duration = match n {
+        "a" | "an" | "one" => "一",
+        "two" => "两",
+        _ if n.parse::<u16>().is_ok_and(|v| v > 0) => n,
+        _ => number(n)?,
+    };
+    let unit = match u.trim_end_matches('s') {
+        "second" => "秒",
+        "minute" => "分钟",
+        "hour" => "小时",
+        _ => return None,
+    };
+    let subject = match &c[1] {
+        "i" => "我",
+        "we" => "我们",
+        "you" => "你",
+        "he" => "他",
+        "she" => "她",
+        "they" => "他们",
+        _ => return None,
+    };
+    let service = match &c[5] {
+        "bus" => "公交车",
+        "train" => "火车",
+        "ferry" => "渡轮",
+        "flight" => "航班",
+        "subway" => "地铁",
+        "tram" => "有轨电车",
+        "shuttle" => "接驳车",
+        "coach" => "长途客车",
+        _ => return None,
+    };
+    let which = match c.get(4).map(|v| v.as_str()) {
+        Some("first ") => "首班",
+        Some("last ") => "末班",
+        Some("next ") => "下一班",
+        _ => "",
+    };
+    let end = match &c[8] {
+        "." => "。",
+        "!" => "！",
+        _ => "",
+    };
+    Some(format!(
+        "{subject}晚了{duration}{unit}，没赶上{which}{service}{end}"
+    ))
+}
+fn weekday(day: &str) -> Option<&'static str> {
+    Some(match day {
+        "monday" => "周一",
+        "tuesday" => "周二",
+        "wednesday" => "周三",
+        "thursday" => "周四",
+        "friday" => "周五",
+        "saturday" => "周六",
+        "sunday" => "周日",
+        _ => return None,
+    })
+}
+
+// A negated validity notice sets a start date. Do not apply this to
+// expiry dates, exceptions, ranges or fragments of a longer sentence.
+pub(super) fn valid_from(text: &str) -> Option<String> {
+    if !text.contains(" valid until ") {
+        return None;
+    }
+    static START: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^(the|this|that|your) (ticket|pass|voucher|coupon|permit|card) ",
+            r"(?:is not|isn['’]t|will not be|won['’]t be) valid until ([a-z]+)(\.?)$"
+        ))
+        .unwrap()
+    });
+    let c = START.captures(text)?;
+    let prefix = match &c[1] {
+        "this" => "这张",
+        "that" => "那张",
+        "your" => "你的",
+        _ => "该",
+    };
+    let item = match &c[2] {
+        "ticket" => "票",
+        "pass" => "通行证",
+        "voucher" => "代金券",
+        "coupon" => "优惠券",
+        "permit" => "许可证",
+        "card" => "卡",
+        _ => return None,
+    };
+    let time = match &c[3] {
+        "tomorrow" => "明天",
+        "noon" => "中午",
+        "midnight" => "午夜",
+        day => weekday(day)?,
+    };
+    let end = if c[4].is_empty() { "" } else { "。" };
+    Some(format!("{prefix}{item}要到{time}才生效{end}"))
+}
+
+// "Up to 48 hours before arrival" is a cutoff, not a window in the
+// final 48 hours. Only parse an explicit permission and its whole deadline.
+pub(super) fn booking_deadline(text: &str) -> Option<String> {
+    if !text.contains(" up to ") {
+        return None;
+    }
+    static DEADLINE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+        r"^(?:you (?:can|may) (cancel|change|modify) (?:your |the )?(booking|reservation|appointment)|",
+        r"(bookings?|reservations?|appointments?) (?:can|may) be (cancelled|canceled|changed|modified)) ",
+        r"up to ([a-z]+|[1-9][0-9]{0,2}) (minutes?|hours?|days?|weeks?) ",
+        r"(in advance|before (?:arrival|departure|hotel check-in|the appointment))(\.?)$"
+    )).unwrap()
+    });
+    let c = DEADLINE.captures(text)?;
+    let action = c.get(1).or_else(|| c.get(4))?.as_str();
+    let subject = c.get(2).or_else(|| c.get(3))?.as_str();
+    let action = if action.starts_with("cancel") {
+        "取消"
+    } else {
+        "更改"
+    };
+    let subject = if subject.starts_with("appointment") {
+        "预约"
+    } else {
+        "预订"
+    };
+    let n = match &c[5] {
+        "a" | "an" => "一",
+        "two" => "两",
+        s if s.bytes().all(|b| b.is_ascii_digit()) => s,
+        s => number(s)?,
+    };
+    let quantity = format!("{n}{}", super::time_unit(&c[6])?);
+    let end = if c[8].is_empty() { "" } else { "。" };
+    let event = match &c[7] {
+        "before arrival" => "抵达",
+        "before departure" => "出发",
+        "before hotel check-in" => "办理入住",
+        "before the appointment" => "预约时间",
+        _ => {
+            return Some(format!(
+                "最迟可以在预定时间前{quantity}{action}{subject}{end}"
+            ))
+        }
+    };
+    Some(format!("最迟可在{event}前{quantity}{action}{subject}{end}"))
+}
+
 // A time attached to a table or alarm describes the reservation or alarm
 // itself. Keep it next to that noun, not the act of setting or booking it.
 pub(super) fn scheduled_request(lower: &str) -> Option<String> {
-    fn number(s: &str) -> Option<&str> {
-        const WORDS: [&str; 12] = [
-            "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
-            "eleven", "twelve",
-        ];
-        const CN: [&str; 12] = [
-            "一", "二", "三", "四", "五", "六", "七", "八", "九", "十", "十一", "十二",
-        ];
-        if s.len() <= 2
-            && s.as_bytes().first() != Some(&b'0')
-            && s.bytes().all(|v| v.is_ascii_digit())
-            && !s.is_empty()
-        {
-            return Some(s);
-        }
-        WORDS.iter().position(|&v| v == s).map(|i| CN[i])
-    }
     fn hour(h: &str) -> Option<String> {
         static CLOCK: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r"^(?:上午|下午|中午|凌晨)?(?:[01]?\d|2[0-3])(?::[0-5]\d|点)$").unwrap()
@@ -63,15 +324,430 @@ pub(super) fn scheduled_request(lower: &str) -> Option<String> {
     ))
 }
 
+// In "the shop closes before the museum" the omitted verb is "closes".
+// Restrict this to two venues. An event or an explicit second verb can
+// instead identify a different reference point (e.g. before a train leaves).
+pub(super) fn compare_hours(text: &str) -> Option<String> {
+    static HOURS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)^(the [a-zé -]{2,38}) (opens|closes) ",
+            r"((?:an?|one|two|three|four|[0-9]{1,3}) (?:minutes?|hours?)) (before|after) ",
+            r"(the (?:[a-z-]+ )?(?:cafe|café|library|bar|shop|museum|station|store|gate|restaurant|",
+            r"kitchen|pool|park|office|hotel|center|centre|mall|market|entrance|desk|bank|bakery|gallery|garden|exhibit))([.!]?)$"
+        )).unwrap()
+    });
+    let c = HOURS.captures(text)?;
+    let comparison = if c[4].eq_ignore_ascii_case("before") {
+        "earlier"
+    } else {
+        "later"
+    };
+    Some(format!(
+        "{} {} {} {comparison} than {} does{}",
+        &c[1], &c[2], &c[3], &c[5], &c[6]
+    ))
+}
+
+// Holding a seat for somebody or for a short time refers to a reservation.
+// Don't replace "hold" elsewhere, e.g. "hold a seat in parliament".
+pub(super) fn reserve_seat(text: &str) -> Option<String> {
+    static SEAT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)\bhold ((?:a|the|this|these|your|our|my|their) seats? for ",
+            r"(?:(?:another )?(?:an?|one|two|three|four|five|ten|fifteen|twenty|[0-9]{1,3}) ",
+            r"(?:minutes?|hours?)|me|us|you|them|him|her))\b"
+        ))
+        .unwrap()
+    });
+    let span = SEAT.find(text)?;
+    let mut input = text.to_owned();
+    input.replace_range(span.start()..span.start() + 4, "reserve");
+    Some(input)
+}
+
+fn ui_and_duration(s: &str, mut add: impl FnMut(&str, &str)) {
+    let has = |words: &[&str]| words.iter().any(|w| word_at(s, w));
+    if word_at(s, "form")
+        && !has(&[
+            "form of",
+            "form a",
+            "to form",
+            "free form",
+            "short form",
+            "long form",
+        ])
+        && (has(&[
+            "online form",
+            "web form",
+            "registration form",
+            "submit the form",
+        ]) || has(&["the form", "this form", "your form"])
+            && has(&[
+                "characters",
+                "field",
+                "fields",
+                "submit",
+                "click",
+                "press enter",
+                "required fields",
+            ]))
+    {
+        add("form", "表单");
+    }
+    // Keep the verb in the hint. A bare noun can induce "set" even in a
+    // request to clear a filter. Avoid lenses, air filters and photo effects.
+    if s.contains("filter")
+        && has(&[
+            "files", "folders", "messages", "results", "rows", "list", "search", "inbox",
+        ])
+        && !has(&[
+            "air", "oil", "water", "camera", "photo", "image", "lens", "coffee",
+        ])
+    {
+        for (action, label) in [("clear", "清除"), ("apply", "应用"), ("remove", "移除")] {
+            if !word_at(s, action) {
+                continue;
+            }
+            for object in ["the filter", "the filters", "the search filter"] {
+                let phrase = format!("{action} {object}");
+                if word_at(s, &phrase) {
+                    add(&phrase, &format!("{label}筛选条件"));
+                }
+            }
+        }
+    }
+    if s.contains(" longer") && s.matches("longer").count() == 1 {
+        // "Takes ten minutes longer" is a difference, not total duration.
+        static EXTRA: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(concat!(
+                r"\b(?:takes?|took|taking) (?:[0-9]+|an?|one|two|three|four|five|six|seven|eight|nine|ten|fifteen|twenty|thirty) ",
+                r"(?:seconds?|minutes?|hours?|days?|weeks?) longer\b"
+            )).unwrap()
+        });
+        if EXTRA.is_match(s) {
+            add("longer", "多花");
+        }
+    }
+    if s.contains("earlier ") && !has(&["earlier than", "train of thought", "bus driver"]) {
+        add("earlier train", "早一点的火车");
+        add("earlier bus", "早一点的公交车");
+    }
+    if s.starts_with("it took ") && s.contains(" tries to ") {
+        add("tries", "尝试");
+    }
+    if s.contains("back online") && has(&["printer", "laptop", "computer", "device", "router"]) {
+        add("back online", "重新联网");
+    }
+}
+
 // Context hints go through the same boundary checks, length cap and user
 // glossary precedence as every other translation term.
 pub(super) fn hints(s: &str, mut add: impl FnMut(&str, &str)) {
     let has = |words: &[&str]| words.iter().any(|w| word_at(s, w));
+    ui_and_duration(s, &mut add);
+    if s.contains("bill") {
+        if has(&["get the bill passed", "get a bill passed"])
+            || (has(&["senate", "parliament", "legislature", "congress"])
+                && has(&[
+                    "pass",
+                    "passed",
+                    "reject",
+                    "rejected",
+                    "debate",
+                    "veto",
+                    "introduce",
+                ]))
+        {
+            add("bill", "法案");
+        } else {
+            // Only an unqualified service request. "Get the bill passed",
+            // "get the bill reduced" and "get the bill split" are different.
+            static REQUEST: LazyLock<Regex> = LazyLock::new(|| {
+                Regex::new(
+                r"^(?:could|can|may) (?:i|we) (?:please )?get the bill(?:,? (?:please|when you(?:'re|’re| are) free|when you have a (?:moment|minute)))?\?$"
+            ).unwrap()
+            });
+            if REQUEST.is_match(s.trim()) {
+                add("get the bill", "把账单拿来");
+            }
+        }
+    }
+    if s.contains("pick ")
+        && has(&[
+            "on your way",
+            "at the station",
+            "at the airport",
+            "from the airport",
+            "from school",
+            "from the station",
+            "by car",
+            "from work",
+        ])
+        && !has(&["lift", "fell", "off the ground", "cheer", "mood", "feel"])
+    {
+        for (pronoun, passenger) in [
+            ("me", "我"),
+            ("us", "我们"),
+            ("him", "他"),
+            ("her", "她"),
+            ("them", "他们"),
+        ] {
+            let phrase = format!("pick {pronoun} up");
+            if s.contains(&phrase) {
+                add(&phrase, &format!("接{passenger}"));
+            }
+        }
+    }
+    // A state lasting through an interval is not a deadline for closing.
+    if s.contains("closed until ")
+        && has(&[
+            "is closed until",
+            "are closed until",
+            "will be closed until",
+        ])
+        && !has(&["not", "never", "only", "further notice"])
+    {
+        add("closed until", "关闭至");
+    }
+    if s.contains("counter") {
+        if has(&[
+            "reset the counter",
+            "increment the counter",
+            "the number on the counter",
+            "counter value",
+            "counter reading",
+        ]) {
+            add("counter", "计数器");
+        } else if word_at(s, "on the counter")
+            && has(&[
+                "left", "put", "place", "placed", "kept", "bowl", "sink", "keys",
+            ])
+            && !has(&[
+                "payment", "cashier", "service", "sales", "ticket", "checkout",
+            ])
+        {
+            add("counter", "台面");
+        }
+    }
+    if s.contains("trial")
+        && has(&[
+            "trial expires",
+            "trial has expired",
+            "trial will expire",
+            "free trial",
+            "trial ends",
+        ])
+        && has(&[
+            "your",
+            "free",
+            "subscription",
+            "plan",
+            "upgrade",
+            "software",
+            "charge you",
+            "payment",
+            "billing",
+            "fee",
+        ])
+        && !has(&["court", "judge", "legal", "jury", "clinical", "drug"])
+    {
+        add("free trial", "免费试用");
+        add("trial", "试用期");
+    }
+    if s.contains("up to ") {
+        static CAPACITY: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+            r"\b(supports?|holds?|stores?|accepts?|accommodates?|lasts?|can (?:add|select|connect|upload|download|send|borrow|save)) up to (?:[0-9]|one\b|two\b|three\b|four\b|five\b|six\b|seven\b|eight\b|nine\b|ten\b)"
+        ).unwrap()
+        });
+        if let Some(c) = CAPACITY.captures(s) {
+            add(
+                "up to",
+                if matches!(&c[1], "last" | "lasts") {
+                    "最长"
+                } else {
+                    "最多"
+                },
+            );
+        }
+    }
+    if s.contains("line")
+        && has(&["line is busy", "line was busy", "line's busy"])
+        && has(&[
+            "call",
+            "called",
+            "calling",
+            "dial",
+            "dialed",
+            "phone",
+            "hang up",
+            "call back",
+            "try again",
+        ])
+    {
+        add("line", "电话");
+        add("busy", "占线");
+    }
+    if has(&["left-click", "right-click", "double-click", "middle-click"]) {
+        add("left-click", "用鼠标左键单击");
+        add("right-click", "右键点击");
+        add("double-click", "双击");
+        add("middle-click", "用鼠标中键单击");
+    }
+    if s.contains("closed through ") && !has(&["not", "never", "only"]) {
+        static WEEK: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+                r"\bclosed through (monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b",
+            )
+            .unwrap()
+        });
+        if let Some(c) = WEEK.captures(s) {
+            if let Some(day) = weekday(&c[1]) {
+                add(&c[0], &format!("关闭至{day}（含当天）"));
+            }
+        }
+    }
+    if s.contains("under ") || s.contains("over ") {
+        static AGE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+            r"\b(?:(?:children|passengers|students|people|applicants|guests|members)(?: must be)?|you must be) ((under|over) ([1-9][0-9]?))\b"
+        ).unwrap()
+        });
+        for c in AGE.captures_iter(s) {
+            let tail = &s[c.get(0).unwrap().end()..];
+            if tail.is_empty()
+                || tail.starts_with([',', '.', '!', '?'])
+                    && !tail.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
+                || tail.starts_with(" years old")
+                || tail.starts_with(" years of age")
+                || [
+                    " can ",
+                    " may ",
+                    " get ",
+                    " travel ",
+                    " enter ",
+                    " ride ",
+                    " must ",
+                    " are ",
+                    " qualify ",
+                    " to apply",
+                    " to enter",
+                    " to register",
+                ]
+                .iter()
+                .any(|k| tail.starts_with(k))
+            {
+                let sense = if &c[2] == "under" { "未满" } else { "超过" };
+                if c[0].starts_with("you must be ") {
+                    add(&c[0], &format!("您的年龄必须{sense}{}岁", &c[3]));
+                } else {
+                    add(&c[1], &format!("{sense}{}岁", &c[3]));
+                }
+            }
+        }
+    }
+    if s.contains(" by ")
+        && has(&[
+            "price",
+            "prices",
+            "cost",
+            "costs",
+            "fee",
+            "fees",
+            "rate",
+            "rates",
+            "sales",
+            "temperature",
+            "speed",
+            "amount",
+        ])
+    {
+        static CHANGE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"\b((dropped|fell|decreased|declined|rose|increased|grew) by) [$€£¥]?[0-9]")
+                .unwrap()
+        });
+        for c in CHANGE.captures_iter(s) {
+            add(
+                &c[1],
+                if matches!(&c[2], "rose" | "increased" | "grew") {
+                    "增加了"
+                } else {
+                    "下降了"
+                },
+            );
+        }
+    }
+    if has(&["late returns"])
+        && has(&[
+            "charge", "fee", "fees", "library", "books", "rental", "rentals",
+        ])
+        && !has(&[
+            "tax",
+            "taxes",
+            "income",
+            "filing",
+            "refund",
+            "returns policy",
+        ])
+    {
+        add("late returns", "逾期归还");
+    }
+    if s.contains("pinned")
+        && has(&["channel", "chat", "conversation", "thread"])
+        && has(&[
+            "message",
+            "post",
+            "note",
+            "comment",
+            "announcement",
+            "reply",
+        ])
+    {
+        add("pinned", "置顶");
+        add("channel", "频道");
+    }
+    if has(&["mouse button", "mouse buttons"]) {
+        add("left mouse button", "鼠标左键");
+        add("right mouse button", "鼠标右键");
+        add("middle mouse button", "鼠标中键");
+    }
+    if s.contains("until further notice") && !s.contains("closed until further notice") {
+        add("until further notice", "直至另行通知");
+    }
+    if has(&["no later than", "no earlier than"]) {
+        add("no later than", "最迟");
+        add("no earlier than", "最早");
+    }
+    if s.contains("corner")
+        && has(&[
+            "page", "screen", "display", "image", "photo", "picture", "drawing", "painting",
+            "window", "canvas",
+        ])
+        && !has(&["left", "right", "hand"])
+    {
+        add("upper corner", "上角");
+        add("lower corner", "下角");
+    }
+    if s.contains("out of paper") && has(&["printer", "copier", "printing", "photocopier"]) {
+        add("out of paper", "缺纸");
+    }
+    if s.contains("cannot be undone") && has(&["action", "operation", "deletion", "change"]) {
+        add("action", "操作");
+        add("cannot be undone", "无法撤销");
+    }
+    if word_at(s, "until you leave the boat") && has(&["ticket", "tickets"]) {
+        add("ticket", "船票");
+        add("tickets", "船票");
+        add("leave the boat", "下船");
+    }
+    if s.contains("travel for free") && has(&["children", "passengers", "seniors"]) {
+        add("travel for free", "免费出行");
+    }
     // An event has a scheduled instant. Instructions such as "finish in
     // 15 minutes" or "respond within 15 minutes" can describe a duration.
     static EVENT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-        r"\b(?:expires?|starts?|begins?|resumes?|unlocks?|restarts?|will (?:expire|resume|start|begin|restart|close|unlock|shut down)) (in (\d+) (seconds?|minutes?|hours?|days?|weeks?))\b"
+        r"\b(?:expires?|starts?|begins?|resumes?|unlocks?|restarts?|will (?:expire|resume|start|begin|restart|close|unlock|shut down|stop working)) (in (\d+) (seconds?|minutes?|hours?|days?|weeks?))\b"
     ).unwrap()
     });
     if s.contains(" in ") {
@@ -123,6 +799,54 @@ pub(super) fn hints(s: &str, mut add: impl FnMut(&str, &str)) {
         add("return window", "退货期限");
         add("refund", "退款");
     }
+    if has(&[
+        "refund",
+        "refunds",
+        "return",
+        "returns",
+        "returnable",
+        "packaging",
+        "product",
+        "package",
+    ]) && has(&[
+        "seal is intact",
+        "seal remains intact",
+        "seal is broken",
+        "broken seal",
+        "original seal",
+        "safety seal",
+    ]) && !has(&[
+        "approval",
+        "official",
+        "certificate",
+        "document",
+        "signature",
+        "contract",
+        "rubber",
+        "gasket",
+    ]) {
+        add("seal", "封条");
+    }
+    if s.contains("backup") {
+        static BACKUP_TASK: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+            r"\bbackup (?:is |has |had |was |will be )?(?:in progress|completed?|finished|started|failed|running|paused|scheduled|restored|saved|cancelled|canceled)\b"
+        ).unwrap()
+        });
+        if BACKUP_TASK.is_match(s)
+            || has(&[
+                "backup of",
+                "backup files",
+                "backup settings",
+                "backup folder",
+                "backup drive",
+                "backup schedule",
+                "backup history",
+            ])
+        {
+            add("backup", "备份");
+        }
+    }
     if has(&["fare", "fares", "luggage", "checked bag", "checked bags"]) {
         add("fare", "票价");
         add("checked bag", "托运行李");
@@ -130,6 +854,111 @@ pub(super) fn hints(s: &str, mut add: impl FnMut(&str, &str)) {
         add("carry-on", "随身行李");
     }
     add("change trains", "换乘");
+    if has(&[
+        "before leaving",
+        "before you leave",
+        "before you get off",
+        "when leaving",
+        "before exiting",
+    ]) {
+        add("collect your luggage", "带好自己的行李");
+        add("collect your bags", "带好自己的行李");
+    }
+    if has(&["flight", "flights", "airport", "airline", "plane"])
+        && !has(&["fire", "security gate", "entrance", "exit"])
+    {
+        static GATE: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"\bgate ([a-z]?[0-9]{1,3}[a-z]?)\b").unwrap());
+        for m in GATE.captures_iter(s) {
+            add(&m[0], &format!("{}号登机口", m[1].to_ascii_uppercase()));
+        }
+    }
+    if has(&["church", "parish", "chapel", "worship"]) {
+        add("evening service", "晚间礼拜");
+        add("morning service", "早间礼拜");
+    }
+    if has(&["light breakfast"]) {
+        add("light breakfast", "简便早餐");
+    }
+    if has(&["station waiting room"]) {
+        add("station waiting room", "候车室");
+    }
+    if has(&["transit ticket", "transit tickets"]) {
+        add("transit ticket", "车票");
+        add("transit tickets", "车票");
+    }
+    if has(&["platform", "platforms"])
+        && !has(&[
+            "software",
+            "developer",
+            "digital",
+            "computing",
+            "network",
+            "social media",
+            "online",
+        ])
+    {
+        if has(&["departure board", "departures board"]) {
+            add("departure board", "发车信息屏");
+            add("departures board", "发车信息屏");
+            add("platform changes", "站台变更");
+        }
+        if has(&["bridge", "underpass", "footbridge", "tunnel", "stairs"])
+            && has(&["opposite platform", "other platform"])
+        {
+            add("opposite platform", "对面站台");
+            add("other platform", "另一侧站台");
+        }
+        if has(&["station platform"]) {
+            add("station platform", "站台");
+        }
+    }
+    let transit = has(&[
+        "train", "trains", "railway", "railroad", "rail", "metro", "subway", "tram",
+    ]) || has(&["bus", "shuttle", "coach"])
+        && has(&[
+            "stops", "departs", "leaves", "arrives", "station", "board", "boarding",
+        ]);
+    if transit
+        && !has(&[
+            "online",
+            "digital",
+            "development",
+            "software",
+            "website",
+            "social media",
+            "space shuttle",
+        ])
+    {
+        static NUMBERED: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"\bplatform ([0-9]{1,3})\b").unwrap());
+        for m in NUMBERED.captures_iter(s) {
+            if !s[m.get(0).unwrap().end()..]
+                .strip_prefix('.')
+                .is_some_and(|t| t.starts_with(|c: char| c.is_ascii_digit()))
+            {
+                add(&m[0], &format!("{}号站台", &m[1]));
+            }
+        }
+        add("platform", "站台");
+    }
+    if s.contains("board") && !has(&["on board", "board of", "board game"]) {
+        static BOARD: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+            r"\b(?:board|boarding|boarded) (?:the |a |this |your |our |their )?(train|tram|bus|ferry|ship|boat)\b"
+        ).unwrap()
+        });
+        for m in BOARD.captures_iter(s) {
+            let verb = match &m[1] {
+                "train" => "登上列车",
+                "tram" => "登上电车",
+                "bus" => "上车",
+                "ferry" => "登上渡轮",
+                _ => "登船",
+            };
+            add(&m[0], verb);
+        }
+    }
     if has(&[
         "video",
         "tv",
@@ -231,11 +1060,33 @@ pub(super) fn hints(s: &str, mut add: impl FnMut(&str, &str)) {
         "repository",
         "git",
         "staged changes",
+        "untracked files",
     ]) {
         add("staged changes", "暂存的更改");
         add("unstaged changes", "未暂存的更改");
         add("committed", "提交");
         add("merge conflict", "合并冲突");
+        add("staging area", "暂存区");
+        add("untracked files", "未跟踪的文件");
+        if has(&["push", "pushed"]) && has(&["commit", "repository", "git"]) {
+            add("pushed", "已推送");
+            add("push", "推送");
+        }
+        if has(&["branch", "branches"])
+            && has(&[
+                "file",
+                "files",
+                "commit",
+                "git",
+                "repository",
+                "merge",
+                "changes",
+                "code",
+            ])
+        {
+            add("check out", "检出");
+            add("branch", "分支");
+        }
     }
     if has(&["pairing", "indicator", "button", "led", "light"]) {
         add("pairing button", "配对键");
@@ -389,7 +1240,329 @@ pub(super) fn hints(s: &str, mut add: impl FnMut(&str, &str)) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn late_arrival_misses_the_service_but_a_near_miss_is_different() {
+        for (s, expected) in [
+            (
+                "we missed the last bus by 3 minutes.",
+                "我们晚了3分钟，没赶上末班公交车。",
+            ),
+            (
+                "she was an hour too late to board the ferry!",
+                "她晚了一小时，没赶上渡轮！",
+            ),
+            (
+                "they were two seconds too late to catch the tram",
+                "他们晚了两秒，没赶上有轨电车",
+            ),
+        ] {
+            assert_eq!(super::missed_departure(s).as_deref(), Some(expected));
+        }
+        for s in [
+            "we almost missed the bus by a minute.",
+            "i was not too late to catch the train.",
+            "we were two minutes late but caught the bus.",
+            "i missed the train by a minute yesterday.",
+            "you missed the flight by design.",
+            "she was a minute too late to make the connection.",
+        ] {
+            assert_eq!(super::missed_departure(s), None, "{s}");
+        }
+    }
+    #[test]
+    fn ticket_validity_starts_only_after_the_negated_boundary() {
+        assert_eq!(
+            super::valid_from("your pass won't be valid until sunday.").as_deref(),
+            Some("你的通行证要到周日才生效。")
+        );
+        assert_eq!(
+            super::valid_from("this coupon is not valid until tomorrow").as_deref(),
+            Some("这张优惠券要到明天才生效")
+        );
+        for s in [
+            "this pass is valid until sunday.",
+            "the pass is not valid until monday at noon.",
+            "the pass is not valid until friday unless activated.",
+            "your card isn't valid until further notice.",
+            "your card is not valid until friday?",
+        ] {
+            assert!(super::valid_from(s).is_none());
+        }
+    }
     use crate::translate::{acceptable, terms};
+
+    #[test]
+    fn separate_requests_for_the_bill_from_approval_or_payment() {
+        let s = "May I get the bill when you have a moment?";
+        assert!(terms(s, "").contains(&("get the bill".into(), "把账单拿来".into())));
+        assert!(!terms(s, "bill=账目").iter().any(|(_, v)| v == "把账单拿来"));
+        let law = "Can we get the bill passed this year?";
+        assert!(terms(law, "").contains(&("bill".into(), "法案".into())));
+        for t in [
+            law,
+            "Could we get the bill paid?",
+            "Can I get the bill split?",
+            "Could we get the bill for last month?",
+        ] {
+            assert!(!terms(t, "").iter().any(|(_, v)| v == "把账单拿来"));
+        }
+    }
+    #[test]
+    fn a_pickup_needs_a_travel_context() {
+        assert!(terms("Could they pick us up from school?", "")
+            .contains(&("pick us up".into(), "接我们".into())));
+        for t in [
+            "A song can pick me up.",
+            "Pick me up off the ground at the airport.",
+            "Pick up the bags at the station.",
+        ] {
+            assert!(!terms(t, "").iter().any(|(_, v)| v == "接我"));
+        }
+    }
+    #[test]
+    fn timed_reservations_preserve_duration_and_unrelated_holds() {
+        assert_eq!(
+            super::reserve_seat("Please hold this seat for another 20 minutes."),
+            Some("Please reserve this seat for another 20 minutes.".into())
+        );
+        assert_eq!(
+            super::reserve_seat("Could you hold a seat for us?"),
+            Some("Could you reserve a seat for us?".into())
+        );
+        for t in [
+            "Hold a seat in the council.",
+            "Hold your seat belt for me.",
+            "The venue can hold 50 seats.",
+            "Hold my seat for years.",
+        ] {
+            assert_eq!(super::reserve_seat(t), None);
+        }
+    }
+
+    #[test]
+    fn hints_preserve_filter_actions_and_time_differences() {
+        for (s, term, zh) in [
+            (
+                "Please clear the filters to see all results.",
+                "clear the filters",
+                "清除筛选条件",
+            ),
+            (
+                "Apply the filter to this list.",
+                "apply the filter",
+                "应用筛选条件",
+            ),
+            ("This form has two required fields.", "form", "表单"),
+            ("The job took five seconds longer.", "longer", "多花"),
+            (
+                "I can take an earlier bus.",
+                "earlier bus",
+                "早一点的公交车",
+            ),
+            (
+                "It took him three tries to unlock the door.",
+                "tries",
+                "尝试",
+            ),
+            ("Get your laptop back online.", "back online", "重新联网"),
+        ] {
+            assert!(terms(s, "").contains(&(term.into(), zh.into())), "{s}");
+            assert!(!terms(s, &format!("{term}=用户指定"))
+                .iter()
+                .any(|(_, v)| v == zh));
+        }
+        for s in [
+            "Take the longer path.",
+            "It no longer takes ten minutes.",
+            "This form of payment is not supported.",
+            "Click to form a group.",
+            "Remove the filter from the camera lens to take photos.",
+            "This book tries to explain how to get back online.",
+        ] {
+            let mut got = vec![];
+            super::ui_and_duration(&s.to_lowercase(), |k, v| {
+                got.push((k.to_owned(), v.to_owned()))
+            });
+            assert!(got.is_empty(), "{s}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn limits_and_polysemous_words_are_constrained_by_context() {
+        for (s, k, v) in [
+            ("The box holds up to 32 cards.", "up to", "最多"),
+            ("The battery lasts up to 4 hours.", "up to", "最长"),
+            ("Call again if the line is busy.", "busy", "占线"),
+            (
+                "We won't charge you when the trial ends.",
+                "trial",
+                "试用期",
+            ),
+            (
+                "Check out the branch to edit the code.",
+                "check out",
+                "检出",
+            ),
+            (
+                "All services are suspended until further notice.",
+                "until further notice",
+                "直至另行通知",
+            ),
+            (
+                "The gallery is closed through Friday.",
+                "closed through friday",
+                "关闭至周五（含当天）",
+            ),
+            ("Children under 8 travel free.", "under 8", "未满8岁"),
+            (
+                "You must be over 21 to enter.",
+                "you must be over 21",
+                "您的年龄必须超过21岁",
+            ),
+            (
+                "There is a fee for late returns.",
+                "late returns",
+                "逾期归还",
+            ),
+            ("The price fell by 7%.", "fell by", "下降了"),
+            ("Customers can board the bus here.", "board the bus", "上车"),
+            (
+                "Your train leaves from platform 12.",
+                "platform 12",
+                "12号站台",
+            ),
+            ("The shuttle stops at platform 3.", "platform 3", "3号站台"),
+            ("The train is at the next platform.", "platform", "站台"),
+            ("A refund requires the original seal.", "seal", "封条"),
+            ("The backup has failed.", "backup", "备份"),
+        ] {
+            assert!(terms(s, "").contains(&(k.into(), v.into())), "{s}");
+            let refs = terms(s, &format!("{k}=自选"));
+            assert!(refs.contains(&(k.into(), "自选".into())));
+            assert_eq!(refs.iter().filter(|(term, _)| term == k).count(), 1);
+        }
+        for (s, v) in [
+            ("Walk up to 3 meters from the sign.", "最多"),
+            ("The price went up to 8 dollars.", "最多"),
+            ("Check out the branch near the river.", "检出"),
+            ("The line was busy at the checkout.", "占线"),
+            (
+                "The court will charge you a fee when the trial ends.",
+                "试用期",
+            ),
+            ("The phone is up to date.", "最多"),
+            ("You must be under 35 kg to ride.", "您的年龄必须未满35岁"),
+            ("Children under 12.5 kg must be accompanied.", "未满12岁"),
+            ("The tax office charges a fee for late returns.", "逾期归还"),
+            ("The file is under 25 MB.", "未满25岁"),
+            (
+                "The bank is not closed through Friday.",
+                "关闭至周五（含当天）",
+            ),
+            ("There are shops on board the ship.", "登船"),
+            ("A digital platform can train the model.", "站台"),
+            ("The space shuttle leaves the launch platform.", "站台"),
+            (
+                "They will return the certificate with its original seal.",
+                "封条",
+            ),
+            ("The backup generator is running.", "备份"),
+        ] {
+            assert!(!terms(s, "").iter().any(|(_, value)| value == v), "{s}");
+        }
+    }
+    #[test]
+    fn cancellation_cutoffs_do_not_apply_to_booking_windows_or_exceptions() {
+        assert_eq!(
+            super::booking_deadline("reservations can be changed up to 48 hours before arrival.")
+                .as_deref(),
+            Some("最迟可在抵达前48小时更改预订。")
+        );
+        assert_eq!(
+            super::booking_deadline(
+                "you may cancel your appointment up to two days before the appointment"
+            )
+            .as_deref(),
+            Some("最迟可在预约时间前两天取消预约")
+        );
+        for text in [
+            "you cannot cancel your booking up to 3 days in advance.",
+            "you can book up to 3 days in advance.",
+            "you can change your booking up to 5 times.",
+            "you may cancel the booking up to two days before arrival for a fee.",
+            "you can cancel your flight up to an hour before check-in.",
+        ] {
+            assert_eq!(super::booking_deadline(text), None);
+        }
+    }
+    #[test]
+    fn valid_negative_paraphrases_keep_both_conditions() {
+        let s = "You cannot enter unless you have a ticket.";
+        assert!(acceptable(s, "如果没有票，就无法进入。", &[]));
+        assert!(!acceptable(s, "如果没有票，就可以进入。", &[]));
+        assert!(!acceptable(s, "如果有票，就无法进入。", &[]));
+        assert!(acceptable(
+            "I don't think it was an accident.",
+            "我认为这并非意外。",
+            &[]
+        ));
+        assert!(!acceptable(
+            "I don't think it was an accident.",
+            "我认为这是意外。",
+            &[]
+        ));
+    }
+    #[test]
+    fn venue_hours_keep_the_same_event_on_both_sides() {
+        assert_eq!(
+            super::compare_hours("The pool opens 30 minutes before the gym entrance.").as_deref(),
+            Some("The pool opens 30 minutes earlier than the gym entrance does.")
+        );
+        assert_eq!(
+            super::compare_hours("The store closes an hour after the mall.").as_deref(),
+            Some("The store closes an hour later than the mall does.")
+        );
+        for s in [
+            "The cafe closes an hour before the train departs.",
+            "The shop closes an hour before the museum opens.",
+            "The station opens an hour before the concert.",
+            "Does the gate open an hour before the park?",
+        ] {
+            assert_eq!(super::compare_hours(s), None);
+        }
+    }
+    #[test]
+    fn hours_locations_and_subscriptions_respect_scope_and_user_terms() {
+        for (s, k, v) in [
+            (
+                "The gallery is closed until Sunday.",
+                "closed until",
+                "关闭至",
+            ),
+            ("I put the bowl on the counter.", "counter", "台面"),
+            ("Reset the counter now.", "counter", "计数器"),
+            ("Your trial expires next month.", "trial", "试用期"),
+            (
+                "Keep the tickets until you leave the boat.",
+                "tickets",
+                "船票",
+            ),
+        ] {
+            assert!(terms(s, "").contains(&(k.into(), v.into())), "{s}");
+            let custom = terms(s, &format!("{k}=我的译法"));
+            assert_eq!(custom[0].1, "我的译法");
+            assert!(!custom.iter().any(|(_, value)| value == v));
+        }
+        for (s, v) in [
+            ("The center is not closed until Monday.", "关闭至"),
+            ("Leave the room closed until noon.", "关闭至"),
+            ("The judge says your trial ends today.", "试用期"),
+            ("I left the ticket on the counter.", "台面"),
+            ("Pay at the counter.", "计数器"),
+        ] {
+            assert!(!terms(s, "").iter().any(|(_, value)| value == v), "{s}");
+        }
+    }
 
     #[test]
     fn reservation_times_stay_with_the_table() {
@@ -419,6 +1592,7 @@ mod tests {
             ("DISMISS", "关闭"),
             ("Dismiss all", "全部关闭"),
             ("2 hours left", "还剩 2 小时"),
+            ("3 files left", "还剩 3 个文件"),
             ("1 WEEK remaining", "还剩 1 周"),
         ] {
             assert_eq!(super::super::known(s, &c).as_deref(), Some(t));
@@ -426,12 +1600,13 @@ mod tests {
         for s in [
             "They dismiss the charge.",
             "2 minutes left to vote",
-            "3 files left",
+            "3 files left in the folder",
             "60 m left",
             "17 seconds remaining.",
         ] {
             assert_eq!(super::super::known(s, &c), None, "{s}");
         }
+        assert!(super::super::countdown("3 files left").is_none());
     }
     #[test]
     fn scheduled_events_are_distinct_from_time_windows() {

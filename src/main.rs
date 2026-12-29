@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 mod cache;
 mod capture;
+mod compact;
 mod config;
 mod engine;
 mod hotkeys;
@@ -56,6 +57,9 @@ fn check(root: &Path, log: &mut String) -> Result<()> {
     Ok(())
 }
 fn main() {
+    if compact::engine_mode() {
+        return;
+    }
     let root = std::env::current_exe()
         .unwrap()
         .parent()
@@ -123,7 +127,18 @@ fn main() {
         .and_then(|i| args.get(i + 1))
         .map(Path::new);
     if let Err(reason) = unsafe { ui::run(&root, preview) } {
-        if preview.is_none() {
+        if let Some(folder) = preview {
+            // The GUI subsystem has no console. Keep offline preview errors
+            // visible to the caller without replacing any existing file.
+            if let Ok(mut log) = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(folder.join("preview-error.txt"))
+            {
+                use std::io::Write;
+                let _ = log.write_all(reason.as_bytes());
+            }
+        } else {
             use windows_sys::Win32::UI::WindowsAndMessaging::*;
             unsafe {
                 MessageBoxW(

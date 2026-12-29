@@ -1,0 +1,10 @@
+#version 460
+#extension GL_GOOGLE_include_directive: require
+#include "common.glsl"
+
+layout(local_size_x=256) in;
+void main(){
+ uint b=gl_WorkGroupID.y*stride+gl_GlobalInvocationID.x;
+ float x=temp[b+gate];
+ temp[b+gate]=x/(1.+exp(-x))*temp[b+up];
+}

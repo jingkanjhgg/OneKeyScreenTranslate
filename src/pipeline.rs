@@ -35,6 +35,12 @@ pub enum Message {
 }
 enum Command {
     Run(Task),
+    Prepare {
+        id: u64,
+        lang: Option<usize>,
+        model: Option<String>,
+    },
+    Notify(Box<dyn Fn() + Send>),
     Standby,
     Shutdown,
 }
@@ -68,20 +74,64 @@ impl Worker {
                 root,
                 ocr: None,
                 engine: None,
+                loading: None,
                 settings: None,
                 cache: cache_dir
                     .map(crate::cache::Memory::with_disk)
                     .unwrap_or_default(),
                 browser: None,
             };
-            while let Ok(next) = input.recv() {
+            let mut notify = None;
+            loop {
+                // A user may leave the editor without pressing Translate.
+                // Unclaimed model loads have a short lifetime even if the
+                // window stays open. A running translation never times out here.
+                let next = if state.loading.is_some() {
+                    match input.recv_timeout(std::time::Duration::from_secs(15)) {
+                        Ok(cmd) => cmd,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            state.loading = None;
+                            continue;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                } else {
+                    let Ok(cmd) = input.recv() else { break };
+                    cmd
+                };
                 let t = match next {
                     Command::Run(task) => task,
+                    Command::Prepare { id, lang, model } => {
+                        if gen.load(Ordering::Acquire) == id {
+                            if let Some(model) = model {
+                                state.prepare_model(&model);
+                            }
+                            if let Some(lang) = lang
+                                .filter(|l| state.ocr.as_ref().map(Reader::language) != Some(*l))
+                            {
+                                // A failed warm-up is retried on the real request,
+                                // where the error can be shown to the user.
+                                state.ocr = Reader::new(&state.root, lang).ok();
+                            }
+                        }
+                        continue;
+                    }
+                    Command::Notify(wake) => {
+                        notify = Some(wake);
+                        continue;
+                    }
                     Command::Standby => {
+                        let had_buffers = state.engine.is_some()
+                            || state.loading.is_some()
+                            || state.ocr.is_some();
                         state.cache.flush();
+                        state.loading = None;
                         state.engine = None;
                         state.ocr = None;
                         state.browser = None;
+                        if had_buffers {
+                            reclaim_free_heaps();
+                        }
                         continue;
                     }
                     Command::Shutdown => {
@@ -95,8 +145,10 @@ impl Worker {
                     continue;
                 }
                 let emit = |m| {
-                    if current() {
-                        let _ = output.send((id, m));
+                    if current() && output.send((id, m)).is_ok() {
+                        if let Some(wake) = &notify {
+                            wake();
+                        }
                     }
                 };
                 let result = state.run(t, &gen, &writes, &emit);
@@ -117,6 +169,29 @@ impl Worker {
             .send(Command::Run(task))
             .map_err(|_| "翻译服务已退出。请重新打开软件。".into())
     }
+    pub fn on_output(&self, wake: impl Fn() + Send + 'static) {
+        let _ = self.tx.send(Command::Notify(Box::new(wake)));
+    }
+    pub fn prepare_screen(&self, cfg: &Config, selecting: bool) {
+        if cfg.local() && !cfg.remote_view {
+            let _ = self.tx.send(Command::Prepare {
+                id: self.epoch.load(Ordering::Acquire),
+                lang: Some(cfg.lang),
+                model: (!selecting && cfg.bundled()).then(|| cfg.model_name().into()),
+            });
+        }
+    }
+    // Only the name of a bundled model crosses this boundary. No editor
+    // contents, credentials, translation requests, or screen capture.
+    pub fn prepare_manual(&self, cfg: &Config) {
+        if cfg.bundled() && cfg.lang <= 2 {
+            let _ = self.tx.send(Command::Prepare {
+                id: self.epoch.load(Ordering::Acquire),
+                lang: None,
+                model: Some(cfg.model_name().into()),
+            });
+        }
+    }
     pub fn standby(&self) {
         let _ = self.tx.send(Command::Standby);
     }
@@ -125,6 +200,29 @@ impl Worker {
         self.epoch.fetch_add(1, Ordering::AcqRel) + 1
     }
 }
+// Ask the process heaps to decommit freed pages after the readers and
+// device have gone away. Leave the working set of live allocations alone.
+fn reclaim_free_heaps() {
+    use windows_sys::Win32::System::{
+        Memory::{HeapOptimizeResources, HeapSetInformation},
+        SystemServices::{
+            HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, HEAP_OPTIMIZE_RESOURCES_INFORMATION,
+        },
+    };
+    let info = HEAP_OPTIMIZE_RESOURCES_INFORMATION {
+        Version: HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION,
+        Flags: 0,
+    };
+    unsafe {
+        HeapSetInformation(
+            std::ptr::null_mut(),
+            HeapOptimizeResources,
+            std::ptr::from_ref(&info).cast(),
+            std::mem::size_of_val(&info),
+        );
+    }
+}
+
 impl Drop for Worker {
     fn drop(&mut self) {
         // Both preview and the UI can exit immediately after the last reply.
@@ -138,20 +236,75 @@ impl Drop for Worker {
     }
 }
 
+// Loading a model does not depend on a particular screenshot. Keep at most
+// one launch across rapid frame changes. Shutdown, standby and changing
+// models cancel and join it. The launch thread never holds any user text.
+struct ModelLoad {
+    model: String,
+    stop: Arc<AtomicU64>,
+    thread: Option<thread::JoinHandle<()>>,
+    ready: Receiver<Result<Engine>>,
+}
+impl ModelLoad {
+    fn start(root: PathBuf, model: &str) -> Option<Self> {
+        let (send, ready) = mpsc::channel();
+        let stop = Arc::new(AtomicU64::new(0));
+        let epoch = stop.clone();
+        let name = model.to_owned();
+        let thread = thread::Builder::new()
+            .spawn(move || {
+                let _ = send.send(Engine::launch_model(&root, &epoch, 0, &name));
+            })
+            .ok()?;
+        Some(Self {
+            model: model.into(),
+            stop,
+            thread: Some(thread),
+            ready,
+        })
+    }
+    fn wait(&self, gen: &AtomicU64, id: u64) -> Result<Option<Engine>> {
+        while gen.load(Ordering::Acquire) == id {
+            match self
+                .ready
+                .recv_timeout(std::time::Duration::from_millis(25))
+            {
+                Ok(r) => return r.map(Some),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err("本机翻译启动中断".into()),
+            }
+        }
+        Ok(None)
+    }
+}
+impl Drop for ModelLoad {
+    fn drop(&mut self) {
+        self.stop.store(1, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
 struct Pipeline {
     closing: Arc<AtomicBool>,
     root: PathBuf,
     ocr: Option<Reader>,
     engine: Option<Engine>,
+    loading: Option<ModelLoad>,
     settings: Option<Config>,
     cache: crate::cache::Memory,
     browser: Option<crate::web::BrowserReader>,
 }
 impl Pipeline {
+    fn prepare_model(&mut self, model: &str) {
+        if self.engine.is_none() && self.loading.is_none() && self.cache.len() == 0 {
+            self.loading = ModelLoad::start(self.root.clone(), model);
+        }
+    }
     fn run(
         &mut self,
         task: Task,
-        gen: &AtomicU64,
+        gen: &Arc<AtomicU64>,
         writes: &Mutex<()>,
         emit: &impl Fn(Message),
     ) -> Result<String> {
@@ -173,13 +326,20 @@ impl Pipeline {
         if !cfg.local()
             || self
                 .engine
-                .as_ref()
-                .is_some_and(|e| e.server.model != cfg.model_name())
+                .as_mut()
+                .is_some_and(|e| e.server.model != cfg.model_name() || !e.alive())
         {
             self.engine = None
         }
+        if !cfg.local()
+            || self
+                .loading
+                .as_ref()
+                .is_some_and(|l| l.model != cfg.model_name())
+        {
+            self.loading = None;
+        }
         let mut blocks = Vec::new();
-        let mut pieces = Vec::new();
         let mut text_parts = Vec::new();
         let screen = matches!(task.work, Work::Screen(_) | Work::Browser(..));
         let target = if let Work::Browser(_, hw) = &task.work {
@@ -190,50 +350,78 @@ impl Pipeline {
         match task.work {
             Work::Screen(mut frame) | Work::Browser(mut frame, _) => {
                 emit(Message::Status("正在读屏幕上的字…"));
-                // Cold start: OCR and loading the local model are independent.
-                let cold = cfg.local() && !self.engine.as_mut().is_some_and(|e| e.alive());
-                let root = &self.root;
-                blocks = thread::scope(|scope| -> Result<_> {
-                    let warm = cold.then(|| {
-                        scope.spawn(|| Engine::launch_model(root, gen, task.id, cfg.model_name()))
-                    });
-                    let page = target
-                        .map(|hw| {
-                            self.browser
-                                .get_or_insert_with(crate::web::BrowserReader::new)
-                                .scan(hw, &frame, cfg.lang)
-                        })
-                        .unwrap_or_default();
-                    if gen.load(Ordering::Acquire) != task.id
+                let page = target
+                    .map(|hw| {
+                        self.browser
+                            .get_or_insert_with(crate::web::BrowserReader::new)
+                            .scan(hw, &frame, cfg.lang)
+                    })
+                    .unwrap_or_default();
+                let stopped = || {
+                    gen.load(Ordering::Acquire) != task.id
                         || target.is_some() && crate::web::browser() != target
-                    {
-                        return Err("请切回网页。".into());
-                    }
-                    let lines = if page.direct {
+                };
+                if stopped() {
+                    return Err("请切回网页。".into());
+                }
+                let mut page = page;
+                if !page.direct {
+                    page.protect(&mut frame);
+                    if frame.solid() {
                         if let Some(ocr) = &mut self.ocr {
+                            ocr.forget_frame();
+                        }
+                        emit(Message::Lines(vec![]));
+                        return Ok("还没看到外文，请滚动网页或换一页。".into());
+                    }
+                }
+                // Cold start: OCR and loading the local model are independent.
+                // A directly readable page may be entirely cached. Don't start
+                // the model until a real translation is needed in that case.
+                if (!page.direct || page.has_images()) && cfg.local() {
+                    self.prepare_model(cfg.model_name());
+                }
+                let root = &self.root;
+                blocks = {
+                    let mut read = |frame, picture| {
+                        if self.ocr.as_ref().map(Reader::language) != Some(cfg.lang) {
+                            self.ocr = Some(Reader::new(root, cfg.lang)?);
+                        }
+                        let ocr = self.ocr.as_mut().unwrap();
+                        ocr.set_single_reader(cfg.compact());
+                        if picture {
+                            ocr.read_picture(root, frame)
+                        } else {
+                            ocr.read_screen(frame)
+                        }
+                    };
+                    let lines = if page.direct {
+                        if page.has_images() {
+                            preview(&page.lines, &self.cache, cfg, emit);
+                            emit(Message::Status("正在识别网页图片…"));
+                            page.read_images(&frame, |crop| {
+                                if stopped() {
+                                    return Err("请切回网页。".into());
+                                }
+                                read(crop, true)
+                            })?;
+                        } else if let Some(ocr) = &mut self.ocr {
                             ocr.forget_frame();
                         }
                         emit(Message::Status("已读取网页原文"));
                         page.lines
                     } else {
-                        page.protect(&mut frame);
-                        if self.ocr.as_ref().map(Reader::language) != Some(cfg.lang) {
-                            self.ocr = Some(Reader::new(root, cfg.lang)?);
-                        }
-                        self.ocr.as_mut().unwrap().read_screen(frame)?
+                        read(frame, false)?
                     };
-                    if let Some(handle) = warm {
-                        self.engine = Some(handle.join().map_err(|_| "本机翻译启动中断")??);
+                    if stopped() {
+                        return Err("请切回网页。".into());
                     }
-                    Ok(lines)
-                })?;
+                    lines
+                };
                 if gen.load(Ordering::Acquire) != task.id {
                     return Ok(String::new());
                 }
                 reading_order(&mut blocks);
-                for line in &blocks {
-                    pieces.push(line.text.clone())
-                }
                 if blocks.is_empty() {
                     emit(Message::Lines(blocks));
                     return Ok("还没看到外文，请滚动网页或换一页。".into());
@@ -250,41 +438,35 @@ impl Pipeline {
                 text_parts = typed_parts(s);
             }
         }
-        pieces.extend(
-            text_parts
-                .iter()
-                .copied()
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_owned),
-        );
+        let pieces = if screen {
+            let context = translate::PageContext::new(&blocks);
+            (0..blocks.len())
+                .map(|i| screen_piece(&context, &blocks, i, cfg, &self.cache))
+                .collect()
+        } else {
+            manual_pieces(&text_parts, cfg)
+        };
         let mut pending = vec![];
         let mut seen = HashSet::new();
-        // Context belongs to this occurrence, not to the global translation cache.
-        let fixed: Vec<_> = (0..blocks.len())
-            .map(|i| {
-                let b = &blocks[i];
-                if !b.translated.is_empty() {
-                    return Some(
-                        translate::glossary(&b.text, cfg).unwrap_or_else(|| b.translated.clone()),
-                    );
-                }
-                translate::counted_action(&blocks, i, cfg)
-                    .or_else(|| translate::contextual(&blocks, i, cfg).map(str::to_owned))
-            })
-            .collect();
+        let mut count_text = 0;
         let mut probe = check.then(crate::cache::Memory::default);
         let cache = probe.as_mut().unwrap_or(&mut self.cache);
-        for (i, text) in pieces.iter().enumerate() {
-            if fixed.get(i).is_some_and(Option::is_some) {
+        for piece in &pieces {
+            if piece.original.trim().is_empty() {
                 continue;
             }
+            count_text += 1;
+            if piece.fixed().is_some() {
+                continue;
+            }
+            let text = piece.key();
             if !seen.insert(text) || cache.touch(text) {
                 continue;
             }
             if let Some(known) = translate::known(text, cfg).filter(|_| !check) {
-                cache.insert_ephemeral(text.clone(), known);
+                cache.insert_ephemeral(text.to_owned(), known);
             } else {
-                pending.push(text.clone());
+                pending.push(text.to_owned());
             }
         }
         if screen {
@@ -295,30 +477,22 @@ impl Pipeline {
                 emit(Message::Lines(
                     blocks
                         .iter()
-                        .enumerate()
-                        .filter_map(|(i, b)| {
-                            let val = fixed[i]
-                                .as_deref()
-                                .or_else(|| cache.get(&b.text).map(String::as_str))?;
-                            if val.is_empty() || val.trim().eq_ignore_ascii_case(b.text.trim()) {
-                                return None;
-                            }
-                            let mut line = b.clone();
-                            line.translated = val.to_owned();
-                            Some(line)
-                        })
+                        .zip(&pieces)
+                        .filter_map(|(b, p)| translated_line(b, p.original, p.lookup(cache)?))
                         .collect(),
                 ));
             } else {
                 emit(Message::Text(
-                    text_parts
+                    pieces
                         .iter()
-                        .map(|&s| cache.get(s).map_or(s, String::as_str))
+                        .map(|p| p.lookup(cache).unwrap_or(p.original))
                         .collect(),
                 ))
             }
         };
         let count = pending.len();
+        // If any part is already visible, start all slots immediately.
+        let quick_start = cfg.local() && count >= 12 && count == count_text;
         if !check {
             publish(cache)
         }
@@ -327,6 +501,20 @@ impl Pipeline {
         }
         let mut remote;
         let server = if cfg.local() {
+            // A replacement text can reuse an in-progress launch. Start
+            // only after a cache miss and keep the explicit check separate.
+            if self.engine.is_none() && self.loading.is_none() && cfg.bundled() && !check {
+                self.loading = ModelLoad::start(self.root.clone(), cfg.model_name());
+            }
+            if let Some(load) = self.loading.as_ref() {
+                emit(Message::Status("正在准备本机翻译，请稍等…"));
+                let result = load.wait(gen, task.id);
+                if matches!(result, Ok(None)) {
+                    return Ok(String::new());
+                }
+                self.loading = None;
+                self.engine = result?;
+            }
             if !self.engine.as_mut().is_some_and(|e| e.alive()) {
                 emit(Message::Status("正在准备本机翻译，请稍等…"));
                 self.engine = Some(Engine::launch_model(
@@ -342,6 +530,9 @@ impl Pipeline {
             &mut remote
         };
         server.cancel_on_exit(self.closing.clone());
+        if cfg.bundled() {
+            server.bind_local_job(gen.clone(), task.id);
+        }
         let cancelled = || gen.load(Ordering::Acquire) != task.id;
         // Serialize the epoch check and in-memory write with interrupt().
         // Network requests, publishing and disk I/O stay outside the lock.
@@ -355,7 +546,8 @@ impl Pipeline {
         if cfg.local() && count > 1 {
             let mut last = None;
             let mut failure = None;
-            translate::stream_local(server, cfg, &pending, cancelled, |text, value| {
+            let lead = prioritize_first_result(&mut pending, server.slots, quick_start);
+            translate::stream_local(server, cfg, &pending, lead, cancelled, |text, value| {
                 let Some(guard) = begin_write() else { return };
                 done += 1;
                 match value {
@@ -373,7 +565,10 @@ impl Pipeline {
                 }
                 drop(guard);
                 let now = std::time::Instant::now();
-                if done == count || last.is_none_or(|t| now.duration_since(t).as_millis() >= 110) {
+                let interval = if screen && count <= 12 { 40 } else { 110 };
+                if done == count
+                    || last.is_none_or(|t| now.duration_since(t).as_millis() >= interval)
+                {
                     publish(cache);
                     last = Some(now);
                 }
@@ -425,6 +620,172 @@ impl Pipeline {
         .to_owned())
     }
 }
+fn screen_source<'a>(line: &'a Line, cfg: &Config, cache: &crate::cache::Memory) -> &'a str {
+    if !line.translated.is_empty() || (line.text.ends_with("%)") && cache.get(&line.text).is_some())
+    {
+        &line.text
+    } else {
+        translate::screen_source(&line.text, cfg)
+    }
+}
+
+struct Piece<'a> {
+    original: &'a str,
+    meaning: Option<translate::Meaning>,
+}
+impl<'a> Piece<'a> {
+    fn local<'b>(
+        original: &'a str,
+        neighbors: impl Iterator<Item = &'b str>,
+        cfg: &Config,
+    ) -> Self {
+        let meaning = if cfg.local() && cfg.lang <= 1 && cfg.glossary.trim().is_empty() {
+            translate::nearby_meaning(original, neighbors)
+        } else {
+            None
+        };
+        Self { original, meaning }
+    }
+    // A contextual label never enters the global cache. A more specific
+    // request uses its own text as the key, leaving the original untouched.
+    fn key(&self) -> &str {
+        match &self.meaning {
+            Some(translate::Meaning::Specific(s)) => s,
+            _ => self.original,
+        }
+    }
+    fn fixed(&self) -> Option<&str> {
+        match &self.meaning {
+            Some(translate::Meaning::Label(s)) => Some(s),
+            _ if self.original.trim().is_empty() => Some(self.original),
+            _ => None,
+        }
+    }
+    fn lookup<'b>(&'b self, cache: &'b crate::cache::Memory) -> Option<&'b str> {
+        self.fixed()
+            .or_else(|| cache.get(self.key()).map(String::as_str))
+    }
+}
+
+fn screen_piece<'a>(
+    context: &translate::PageContext,
+    blocks: &'a [Line],
+    i: usize,
+    cfg: &Config,
+    cache: &crate::cache::Memory,
+) -> Piece<'a> {
+    let current = &blocks[i];
+    let original = screen_source(current, cfg, cache);
+    if let Some(label) = context.fixed_line(i, cfg) {
+        return Piece {
+            original,
+            meaning: Some(translate::Meaning::Label(label)),
+        };
+    }
+    let (x, y, _, h) = current.rect;
+    let neighbors = (i.saturating_sub(6)..(i + 7).min(blocks.len()))
+        .filter(|&j| j != i)
+        .filter_map(|j| {
+            let row = &blocks[j];
+            let (a, b, _, d) = row.rect;
+            let unit = h.max(d).max(1);
+            let same_list = (a - x).abs() <= unit * 3 && (b - y).abs() <= unit * 12;
+            let same_row = (b - y).abs() <= unit / 2 && (a - x).abs() <= unit * 36;
+            (same_list || same_row).then_some(row.text.as_str())
+        });
+    Piece::local(original, neighbors, cfg)
+}
+
+fn adjacent<'a>(items: impl Iterator<Item = &'a str>) -> impl Iterator<Item = &'a str> {
+    let mut newline = false;
+    items
+        .take_while(move |s| {
+            if *s == "\r\n" {
+                if newline {
+                    return false;
+                }
+                newline = true;
+            } else if !s.trim().is_empty() {
+                newline = false;
+            }
+            true
+        })
+        .filter(|s| !s.trim().is_empty())
+        .take(6)
+}
+fn manual_pieces<'a>(parts: &[&'a str], cfg: &Config) -> Vec<Piece<'a>> {
+    parts
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| {
+            if parts.len() == 1 || s.trim().is_empty() {
+                return Piece {
+                    original: s,
+                    meaning: None,
+                };
+            }
+            let before = adjacent(parts[..i].iter().copied().rev());
+            let after = adjacent(parts[i + 1..].iter().copied());
+            Piece::local(s, before.chain(after), cfg)
+        })
+        .collect()
+}
+
+fn translated_line(line: &Line, source: &str, value: &str) -> Option<Line> {
+    if value.is_empty() || value.trim().eq_ignore_ascii_case(source.trim()) {
+        return None;
+    }
+    let mut result = line.clone();
+    result.translated.clear();
+    result.translated.push_str(value);
+    // Copy the original, verified percentage verbatim. No number is inferred.
+    result.translated.push_str(line.text.strip_prefix(source)?);
+    Some(result)
+}
+
+// Show verified results while the model or image reader is still starting.
+fn preview(blocks: &[Line], cache: &crate::cache::Memory, cfg: &Config, emit: &impl Fn(Message)) {
+    let mut rows = Vec::new();
+    let context = translate::PageContext::new(blocks);
+    for (i, line) in blocks.iter().enumerate() {
+        let piece = screen_piece(&context, blocks, i, cfg, cache);
+        let value = piece
+            .lookup(cache)
+            .map(str::to_owned)
+            .or_else(|| translate::known(piece.key(), cfg));
+        if let Some(row) = value.and_then(|v| translated_line(line, piece.original, &v)) {
+            rows.push(row);
+        }
+    }
+    if !rows.is_empty() {
+        emit(Message::Lines(rows));
+    }
+}
+
+// An edit superseding a large job must not wait for the backend if every
+// line can already be answered locally. Keep work on the UI thread bounded,
+// and leave unknown text, custom terminology and all remote work to run().
+pub(crate) fn ready_manual(text: &str, cfg: &Config) -> Option<String> {
+    if !cfg.local()
+        || cfg.lang > 2
+        || !cfg.glossary.is_empty()
+        || text.len() > 256
+        || text.trim().is_empty()
+        || text.lines().count() > 8
+    {
+        return None;
+    }
+    let mut answer = String::with_capacity(text.len());
+    for part in manual_pieces(&typed_parts(text), cfg) {
+        if let Some(t) = part.fixed() {
+            answer.push_str(t);
+        } else {
+            answer.push_str(&translate::known(part.key(), cfg)?);
+        }
+    }
+    Some(answer)
+}
+
 // Keep the original separators. Splitting a long line for the model must not
 // insert a line break into the result or discard indentation and empty lines.
 fn typed_parts(text: &str) -> Vec<&str> {
@@ -483,6 +844,17 @@ fn typed_chunk(text: &str) -> &str {
     prefix
 }
 
+// Keep the heading first. Give it and one short, nearby line a head start
+// before a large prompt batch can occupy the GPU. Publishing uses source
+// keys, so the display order, positions and duplicates remain unchanged.
+fn prioritize_first_result(pending: &mut [String], slots: usize, needed: bool) -> bool {
+    if !needed || slots < 8 || pending.len() < 12 {
+        return false;
+    }
+    let shortest = (1..8).min_by_key(|&i| pending[i].chars().count()).unwrap();
+    pending.swap(1, shortest);
+    true
+}
 // Translate main headings and upper-viewport body text before peripheral or
 // lower-edge labels without altering display order.
 fn prioritize_pending(blocks: &[Line], pending: &mut Vec<String>) {
@@ -519,6 +891,322 @@ fn prioritize_pending(blocks: &[Line], pending: &mut Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn manual_context_stops_at_paragraphs_and_cannot_pollute_the_cache() {
+        let mut cfg = Config::default();
+        let text = "Git\nCheckout\n\nYour cart\nCheckout\n \nCheckout";
+        let plan = manual_pieces(&typed_parts(text), &cfg);
+        let mut cache = crate::cache::Memory::default();
+        cache.insert("Checkout".to_owned(), "缓存".to_owned());
+        let results: Vec<_> = plan
+            .iter()
+            .filter(|p| p.original == "Checkout")
+            .map(|p| p.lookup(&cache))
+            .collect();
+        assert_eq!(results, [Some("检出"), Some("结账"), Some("缓存")]);
+        cfg.glossary = "checkout=办理退房".into();
+        assert!(manual_pieces(&typed_parts(text), &cfg)
+            .iter()
+            .all(|p| p.meaning.is_none()));
+        cfg.glossary.clear();
+        cfg.mode = 1;
+        assert!(manual_pieces(&typed_parts(text), &cfg)
+            .iter()
+            .all(|p| p.meaning.is_none()));
+    }
+    #[test]
+    fn screen_context_does_not_cross_columns_or_overwrite_original_text() {
+        let cfg = Config::default();
+        let line = |s: &str, x, y| Line {
+            text: s.into(),
+            height: 16,
+            rect: (x, y, 140, 16),
+            translated: String::new(),
+            color: 0,
+            cell: None,
+        };
+        let lines = vec![
+            line("Train timetable", 10, 8),
+            line("Platform", 10, 36),
+            line("Platform", 350, 66),
+            line("The waiting room is closed.", 10, 84),
+        ];
+        let cache = crate::cache::Memory::default();
+        let page = translate::PageContext::new(&lines);
+        let piece = |i| screen_piece(&page, &lines, i, &cfg, &cache);
+        assert_eq!(piece(1).fixed(), Some("站台"));
+        assert!(piece(2).fixed().is_none());
+        assert_eq!(piece(3).original, "The waiting room is closed.");
+        assert_eq!(piece(3).key(), "The station waiting room is closed.");
+        assert_eq!(
+            translated_line(&lines[3], piece(3).original, "候车室已关闭。")
+                .unwrap()
+                .text,
+            lines[3].text
+        );
+    }
+    #[test]
+    fn immediate_manual_answers_are_complete_local_and_keep_spacing() {
+        let mut cfg = Config::default();
+        let s = "  10 files remaining\n\n\tPause download  ";
+        assert_eq!(
+            ready_manual(s, &cfg).as_deref(),
+            Some("  还剩 10 个文件\r\n\r\n\t暂停下载  ")
+        );
+        assert_eq!(ready_manual("ログイン", &cfg).as_deref(), Some("登录"));
+        for text in [
+            "\n\t  ",
+            "Open\nThe window looks out over the harbour.",
+            "The bus has left.",
+        ] {
+            assert_eq!(ready_manual(text, &cfg), None);
+        }
+        assert_eq!(ready_manual(&"Open\n".repeat(9), &cfg), None);
+        assert_eq!(ready_manual(&"a".repeat(257), &cfg), None);
+        cfg.glossary = "open=营业".into();
+        assert_eq!(ready_manual("Open", &cfg), None);
+        cfg.glossary.clear();
+        cfg.mode = 1;
+        assert_eq!(ready_manual(s, &cfg), None);
+    }
+    #[test]
+    fn cached_or_fixed_text_does_not_require_a_successful_model_start() {
+        let mut p = test_pipeline();
+        let cfg = Config::default();
+        let gen = Arc::new(AtomicU64::new(1));
+        let run = |p: &mut Pipeline, text: &str| {
+            p.run(
+                Task {
+                    id: 1,
+                    config: cfg.clone(),
+                    work: Work::Typed(text.into()),
+                },
+                &gen,
+                &Mutex::new(()),
+                &|_| {},
+            )
+        };
+        let (send, ready) = mpsc::channel();
+        send.send(Err("模拟启动错误".into())).unwrap();
+        p.loading = Some(ModelLoad {
+            model: cfg.model_name().into(),
+            stop: Default::default(),
+            thread: None,
+            ready,
+        });
+        assert_eq!(run(&mut p, "3 of 10 items selected").unwrap(), "翻译完成");
+        p.cache.insert(
+            "There is a card on the desk.".into(),
+            "桌子上有张卡片。".into(),
+        );
+        assert!(run(&mut p, "There is a card on the desk.").is_ok());
+        assert!(p.loading.is_some());
+        assert_eq!(
+            run(&mut p, "There is an envelope on the desk.").unwrap_err(),
+            "模拟启动错误"
+        );
+        assert!(p.loading.is_none());
+    }
+    #[test]
+    fn cancelled_frame_keeps_startup_available_but_drop_stops_it() {
+        let stop = Arc::new(AtomicU64::new(0));
+        let (_tx, ready) = mpsc::channel();
+        let load = ModelLoad {
+            model: String::new(),
+            stop: stop.clone(),
+            thread: None,
+            ready,
+        };
+        assert!(load.wait(&AtomicU64::new(2), 1).unwrap().is_none());
+        assert_eq!(stop.load(Ordering::Acquire), 0);
+        drop(load);
+        assert_eq!(stop.load(Ordering::Acquire), 1);
+    }
+    #[test]
+    fn blank_frame_clears_results_without_ocr_or_model_files() {
+        let mut pipeline = test_pipeline();
+        let frame = Frame {
+            area: (0, 0, 96, 48),
+            data: vec![170; 96 * 48 * 4],
+        };
+        let cleared = std::cell::Cell::new(false);
+        let result = pipeline.run(
+            Task {
+                id: 1,
+                config: Config::default(),
+                work: Work::Screen(Arc::new(frame)),
+            },
+            &Arc::new(AtomicU64::new(1)),
+            &Mutex::new(()),
+            &|m| {
+                if let Message::Lines(lines) = m {
+                    assert!(lines.is_empty());
+                    cleared.set(true);
+                }
+            },
+        );
+        assert!(result.is_ok() && cleared.get());
+        assert!(pipeline.ocr.is_none() && pipeline.engine.is_none());
+    }
+    #[test]
+    fn notify_after_enqueue_including_cached_replies_and_errors() {
+        let worker = Worker::start(PathBuf::new());
+        let (tx, wake) = mpsc::channel();
+        worker.on_output(move || tx.send(()).unwrap());
+        for text in ["Save", "Save", ""] {
+            let id = worker.interrupt();
+            worker
+                .submit(Task {
+                    id,
+                    config: Config::default(),
+                    work: Work::Typed(text.into()),
+                })
+                .unwrap();
+            let mut got = String::new();
+            loop {
+                wake.recv_timeout(std::time::Duration::from_secs(3))
+                    .unwrap();
+                let (reply, msg) = worker.rx.try_recv().unwrap();
+                assert_eq!(reply, id);
+                match msg {
+                    Message::Text(s) => got = s,
+                    Message::Done(result) => {
+                        assert_eq!(result.is_err(), text.is_empty());
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(got, if text.is_empty() { "" } else { "保存" });
+        }
+    }
+    #[test]
+    fn changing_progress_only_reuses_the_exact_action_and_destination() {
+        let mut cfg = Config::default();
+        let mut cache = crate::cache::Memory::default();
+        cache.insert(
+            "Moving files to the folder".into(),
+            "正在将文件移到文件夹".into(),
+        );
+        let row = |text: &str| Line {
+            rect: (0, 0, 260, 18),
+            height: 18,
+            cell: None,
+            color: 0,
+            text: text.into(),
+            translated: String::new(),
+        };
+        let rows = [
+            row("Moving files to the folder (9%)"),
+            row("Moving files to the folder (100%)"),
+            row("Moving files to the drive (9%)"),
+            row("Copying files to the folder (9%)"),
+            row("25 files remaining"),
+            row("1 folder remaining"),
+            row("2 files remaining in the queue"),
+        ];
+        let got = std::cell::RefCell::new(Vec::new());
+        preview(&rows, &cache, &cfg, &|m| {
+            if let Message::Lines(v) = m {
+                got.replace(v.into_iter().map(|l| l.translated).collect());
+            }
+        });
+        assert_eq!(
+            *got.borrow(),
+            [
+                "正在将文件移到文件夹 (9%)",
+                "正在将文件移到文件夹 (100%)",
+                "还剩 25 个文件",
+                "还剩 1 个文件夹"
+            ]
+        );
+        for text in [
+            "Battery level (63%)",
+            "Moving files (101%)",
+            "Moving files (3.4%)",
+            "Moving files (09%)",
+            "Moving files (9%) failed",
+            "Moving 8 files (20%)",
+            "Moving files (0%) (100%)",
+            "Moving a.txt (8%)",
+        ] {
+            assert_eq!(translate::screen_source(text, &cfg), text);
+        }
+        let text = rows[0].text.as_str();
+        cfg.mode = 1;
+        assert_eq!(translate::screen_source(text, &cfg), text);
+        cfg.mode = 0;
+        cfg.lang = 2;
+        assert_eq!(translate::screen_source(text, &cfg), text);
+        cfg.lang = 0;
+        cfg.glossary = "Moving files=迁移数据".into();
+        assert_eq!(translate::screen_source(text, &cfg), text);
+        assert!(translate::PageContext::new(&rows)
+            .fixed_line(4, &cfg)
+            .is_none());
+        cfg.glossary.clear();
+        cache.insert(text.into(), "完整译文 (9%)".into());
+        assert_eq!(screen_source(&rows[0], &cfg, &cache), text);
+    }
+    #[test]
+    fn shared_page_hints_are_reset_for_every_pass() {
+        let cfg = Config::default();
+        let row = |text: &str| Line {
+            rect: (0, 0, 220, 18),
+            height: 18,
+            cell: None,
+            color: 0,
+            text: text.into(),
+            translated: String::new(),
+        };
+        let rows = [
+            "Playground",
+            "Activity",
+            "Space",
+            "Python",
+            ".github",
+            "News",
+        ]
+        .map(row);
+        let page = translate::PageContext::new(&rows);
+        let ordinary = translate::PageContext::new(&rows[..3]);
+        for i in [2, 0, 1, 1, 0] {
+            assert_eq!(
+                page.fixed_line(i, &cfg).as_deref(),
+                Some(["在线编程", "动态", "太空"][i])
+            );
+            assert_eq!(ordinary.fixed_line(i, &cfg), None);
+        }
+    }
+    #[test]
+    fn preview_preserves_user_terms_and_cached_results() {
+        let cfg = Config {
+            glossary: "Home=起始页".into(),
+            ..Config::default()
+        };
+        let mut cache = crate::cache::Memory::default();
+        cache.insert("User preferences".into(), "用户偏好设置".into());
+        let labels = [
+            "Home",
+            "User preferences",
+            "An untranslated article heading",
+        ]
+        .map(|s| Line {
+            rect: (0, 0, 200, 20),
+            height: 20,
+            cell: None,
+            color: 0,
+            text: s.to_owned(),
+            translated: String::new(),
+        });
+        let got = std::cell::RefCell::new(Vec::new());
+        preview(&labels, &cache, &cfg, &|msg| {
+            if let Message::Lines(v) = msg {
+                got.replace(v.into_iter().map(|l| l.translated).collect());
+            }
+        });
+        assert_eq!(*got.borrow(), ["起始页", "用户偏好设置"]);
+    }
     #[test]
     fn typed_translation_retains_indent_blank_lines_and_wrapped_text() {
         let worker = Worker::start(PathBuf::new());
@@ -656,6 +1344,7 @@ mod tests {
             root: PathBuf::new(),
             ocr: None,
             engine: None,
+            loading: None,
             settings: None,
             cache: Default::default(),
             browser: None,
@@ -734,11 +1423,16 @@ mod tests {
         };
         let reply = std::cell::RefCell::new(String::new());
         let result = p
-            .run(task, &AtomicU64::new(1), &Mutex::new(()), &|msg| {
-                if let Message::Text(s) = msg {
-                    reply.replace(s);
-                }
-            })
+            .run(
+                task,
+                &Arc::new(AtomicU64::new(1)),
+                &Mutex::new(()),
+                &|msg| {
+                    if let Message::Text(s) = msg {
+                        reply.replace(s);
+                    }
+                },
+            )
             .unwrap();
         assert_eq!(result, "连接成功。");
         assert_eq!(&*reply.borrow(), "请打开设置窗口。");
@@ -777,13 +1471,46 @@ mod tests {
             config: cfg,
             work: Work::Typed("Port\n\nPort".into()),
         };
-        p.run(task, &AtomicU64::new(1), &Mutex::new(()), &|msg| {
-            if let Message::Text(s) = msg {
-                result.replace(s);
-            }
-        })
+        p.run(
+            task,
+            &Arc::new(AtomicU64::new(1)),
+            &Mutex::new(()),
+            &|msg| {
+                if let Message::Text(s) = msg {
+                    result.replace(s);
+                }
+            },
+        )
         .unwrap();
         assert_eq!(&*result.borrow(), "指定译法\r\n\r\n指定译法");
+    }
+    #[test]
+    fn first_result_keeps_the_heading_and_ignores_faraway_shortcuts() {
+        let original: Vec<_> = [
+            "Heading",
+            "Another longer sentence",
+            "Small",
+            "Some more",
+            "Heading 2",
+            "More text",
+            "Text here",
+            "Lists here",
+            "OK",
+            "A",
+            "B",
+            "C",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let mut lines = original.clone();
+        assert!(!prioritize_first_result(&mut lines, 4, true));
+        assert!(!prioritize_first_result(&mut lines, 16, false));
+        assert!(!prioritize_first_result(&mut lines[..7], 16, true));
+        assert_eq!(lines, original);
+        assert!(prioritize_first_result(&mut lines, 16, true));
+        assert_eq!(&lines[..3], ["Heading", "Small", "Another longer sentence"]);
+        assert_eq!(&lines[3..], &original[3..]);
     }
     #[test]
     fn prioritize_pending_prefers_upper_headings_and_body_without_dropping() {

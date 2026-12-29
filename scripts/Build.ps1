@@ -26,6 +26,7 @@ foreach ($item in @('icon.ico','sample.png','tesseract50.dll','leptonica-1.82.0.
     Copy-Item -LiteralPath (Join-Path $Runtime $item) -Destination $Output -Recurse
 }
 Copy-Item -LiteralPath $exe -Destination (Join-Path $Output '启元翻译.exe')
+& (Join-Path $PSScriptRoot 'Set-Version.ps1') -Executable (Join-Path $Output '启元翻译.exe')
 New-Item -ItemType Directory -Path (Join-Path $Output 'scripts') | Out-Null
 Copy-Item -LiteralPath (Join-Path $project 'scripts\Get-Model.ps1') -Destination (Join-Path $Output 'scripts')
 Copy-Item -Path (Join-Path $project 'scripts\Download-*.cmd') -Destination $Output

@@ -55,9 +55,12 @@ struct HttpClient {
 }
 #[derive(Clone)]
 pub struct Server {
+    compact: Option<Arc<crate::compact::Local>>,
     closing: Option<Arc<AtomicBool>>,
+    generation: Option<(Arc<AtomicU64>, u64)>,
     http: Arc<Mutex<Option<Arc<HttpClient>>>>,
     pub model: String,
+    pub slots: usize,
     token: String,
     host: String,
     port: u16,
@@ -105,9 +108,12 @@ impl Server {
             .trim_end_matches('/');
         let base = base.strip_suffix("/chat/completions").unwrap_or(base);
         Ok(Self {
+            compact: None,
             closing: None,
+            generation: None,
             http: Arc::new(Mutex::new(None)),
             model: cfg.model.trim().into(),
+            slots: DEFAULT_SLOTS,
             token: cfg.key.clone(),
             host,
             port,
@@ -119,7 +125,24 @@ impl Server {
     pub fn cancel_on_exit(&mut self, closing: Arc<AtomicBool>) {
         self.closing = Some(closing);
     }
-    fn chat_request(&self, payload: Value) -> Result<Value> {
+    pub fn bind_local_job(&mut self, generation: Arc<AtomicU64>, id: u64) {
+        self.generation = Some((generation, id));
+    }
+    fn superseded(&self) -> bool {
+        self.generation
+            .as_ref()
+            .is_some_and(|(current, id)| current.load(Ordering::Acquire) != *id)
+    }
+    fn chat_request(&self, mut payload: Value) -> Result<Value> {
+        // The bundled server can stop decoding when its client disconnects.
+        // Use streaming to get cancellation points, never to show unverified
+        // text. Custom models and external endpoints keep their protocol.
+        if self.generation.is_some() {
+            if self.superseded() {
+                return Err("已停止".into());
+            }
+            payload["stream"] = Value::Bool(true);
+        }
         let Some(closing) = &self.closing else {
             return self.request(Some(payload));
         };
@@ -147,6 +170,13 @@ impl Server {
         Err("已停止".into())
     }
     pub fn chat(&self, payload: Value) -> Result<String> {
+        if let Some(model) = &self.compact {
+            if self.superseded() {
+                return Err("已停止".into());
+            }
+            let text = model.request(&payload, self.generation.clone(), self.closing.clone())?;
+            return strip_think(&text);
+        }
         let result = self.chat_request(payload)?;
         if result["choices"][0]["finish_reason"] == "length" {
             return Err("译文过长，请分段翻译。".into());
@@ -198,6 +228,7 @@ impl Server {
     fn request(&self, payload: Option<Value>) -> Result<Value> {
         unsafe {
             let health = payload.is_none();
+            let streaming = !health && self.generation.is_some();
             let url = if health {
                 "/health".to_string()
             } else {
@@ -242,6 +273,9 @@ impl Server {
                 headers.push_str(&format!("Authorization: Bearer {}\r\n", self.token));
             }
             let body = payload.map(|v| v.to_string()).unwrap_or_default();
+            if streaming && self.superseded() {
+                return Err("已停止".into());
+            }
             if WinHttpSendRequest(
                 req.0,
                 wide(&headers).as_ptr(),
@@ -281,7 +315,24 @@ impl Server {
             let mut data = Vec::new();
             loop {
                 let mut read = 0;
-                if WinHttpReadData(req.0, buf.as_mut_ptr().cast(), 8192, &mut read) == 0 {
+                // Read only what is available. Waiting for 8 KiB at a time
+                // can block a replacement task for an entire long sentence.
+                // Only this thread drops the synchronous request handle.
+                let mut size = buf.len() as u32;
+                if streaming {
+                    if self.superseded() {
+                        return Err("已停止".into());
+                    }
+                    if WinHttpQueryDataAvailable(req.0, &mut size) == 0 {
+                        self.reset_client();
+                        return Err("本机翻译连接中断".into());
+                    }
+                    if size == 0 {
+                        break;
+                    }
+                    size = size.min(buf.len() as u32);
+                }
+                if WinHttpReadData(req.0, buf.as_mut_ptr().cast(), size, &mut read) == 0 {
                     self.reset_client();
                     return Err("网络中断".into());
                 }
@@ -293,9 +344,63 @@ impl Server {
                     return Err("回复过长".into());
                 }
             }
+            if streaming {
+                return stream_result(&data);
+            }
             serde_json::from_slice(&data).map_err(|_| "无法读取翻译结果。".into())
         }
     }
+}
+// One JSON object per data line in the local chat server's event stream.
+// Parse after reassembly so UTF-8 and JSON may cross any read boundary.
+fn stream_result(data: &[u8]) -> Result<Value> {
+    let bad = || "本机翻译结果不完整。".to_owned();
+    let mut content = String::new();
+    let mut reason = None;
+    let mut done = false;
+    for line in std::str::from_utf8(data)
+        .map_err(|_| bad())?
+        .lines()
+        .map(str::trim)
+    {
+        if line.is_empty() || line.starts_with(':') {
+            continue;
+        }
+        if done {
+            return Err(bad());
+        }
+        let event = line.strip_prefix("data:").ok_or_else(bad)?.trim();
+        if event == "[DONE]" {
+            done = true;
+            continue;
+        }
+        let json: Value = serde_json::from_str(event).map_err(|_| bad())?;
+        let choice = &json["choices"][0];
+        if reason.is_some()
+            || !choice["delta"].is_object()
+            || !json["error"].is_null()
+            || choice.get("index").is_some_and(|i| i.as_u64() != Some(0))
+        {
+            return Err(bad());
+        }
+        let text = &choice["delta"]["content"];
+        if !text.is_null() {
+            content.push_str(text.as_str().ok_or_else(bad)?);
+        }
+        if !choice["finish_reason"].is_null() {
+            reason = Some(match choice["finish_reason"].as_str() {
+                Some("stop") => "stop",
+                Some("length") => "length",
+                _ => return Err(bad()),
+            });
+        }
+    }
+    if !done || content.is_empty() || reason.is_none() {
+        return Err(bad());
+    }
+    // Use the same length check, cleanup, number and glossary checks as
+    // unstreamed responses.
+    Ok(serde_json::json!({"choices":[{"message":{"content":content},"finish_reason":reason}]}))
 }
 fn strip_think(content: &str) -> Result<String> {
     static CLOSED: LazyLock<Regex> =
@@ -372,16 +477,62 @@ fn diagnose_engine_error(stderr: &str, exited: Option<ExitStatus>) -> String {
         (None, None) => "本机翻译未能就绪。请退出后重试。".into(),
     }
 }
-pub struct Engine {
+// Keep each offline engine below the lifetime of its owning app. The
+// compact worker also waits for its pipe handshake before opening Vulkan.
+pub(crate) struct ServerProcess {
     child: Child,
     _job: OwnedHandle,
-    pub server: Server,
 }
-impl Drop for Engine {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
+pub(crate) fn supervise(mut child: Child) -> Result<ServerProcess> {
+    let job = unsafe {
+        let j = CreateJobObjectW(null(), null());
+        let mut l: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
+        l.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if j.is_null()
+            || SetInformationJobObject(
+                j,
+                JobObjectExtendedLimitInformation,
+                (&l as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                size_of_val(&l) as u32,
+            ) == 0
+            || AssignProcessToJobObject(j, child.as_raw_handle()) == 0
+        {
+            if !j.is_null() {
+                CloseHandle(j);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("无法管理本机翻译进程。".into());
+        }
+        OwnedHandle::from_raw_handle(j)
+    };
+    Ok(ServerProcess { child, _job: job })
+}
+impl ServerProcess {
+    pub(crate) fn finish(&mut self) {
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        // The caller has closed the input pipe. Let the worker release its
+        // driver state normally, with a bound on stalled shutdown.
+        unsafe {
+            WaitForSingleObject(self.child.as_raw_handle(), 200);
+        }
+        self.reap();
+    }
+    fn reap(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+        }
         let _ = self.child.wait();
     }
+}
+impl Drop for ServerProcess {
+    fn drop(&mut self) {
+        self.reap();
+    }
+}
+pub struct Engine {
+    process: Option<ServerProcess>,
+    pub server: Server,
 }
 pub fn valid_gguf(file: &str) -> bool {
     let lower = file.to_ascii_lowercase();
@@ -513,39 +664,48 @@ fn single_nvidia(devices: &str, report: &str) -> bool {
     // Missing driver data is OK for a retry, but multiple readings are ambiguous.
     report.trim().lines().count() <= 1 && SINGLE.is_match(devices.trim())
 }
-fn nvidia_placement(
-    devices: &str,
-    weights: &Path,
-    gen: &AtomicU64,
-    id: u64,
-) -> Option<Placement<'static>> {
-    // On Windows the Vulkan budget may include pageable memory. Check real
-    // headroom only when loading bundled weights, never on the capture path.
-    let devices = devices.to_ascii_lowercase();
-    if !devices.contains("nvidia") || devices.contains("radeon") || devices.contains("arc") {
-        return None;
-    }
+const DEFAULT_SLOTS: usize = 4;
+const CONTEXT_PER_SLOT: usize = 1536;
+
+fn driver_memory(gen: &AtomicU64, id: u64) -> Option<String> {
     let system = PathBuf::from(std::env::var_os("SystemRoot")?).join("System32");
-    if !system.is_absolute() {
+    let smi = system.join("nvidia-smi.exe");
+    if !system.is_absolute() || !smi.is_file() {
         return None;
     }
-    let free = probe_output(
-        Command::new(system.join("nvidia-smi.exe"))
+    probe_output(
+        Command::new(smi)
             .current_dir(&system)
             .args(["--query-gpu=memory.free", "--format=csv,noheader,nounits"]),
         gen,
         id,
     )
-    .unwrap_or_default();
-    if low_vram(&free, weights.metadata().ok()?.len()) {
+}
+fn nvidia_placement(devices: &str, weights: &Path, free: &str) -> Option<Placement<'static>> {
+    let devices = devices.to_ascii_lowercase();
+    if !devices.contains("nvidia") || devices.contains("radeon") || devices.contains("arc") {
+        return None;
+    }
+    if low_vram(free, weights.metadata().ok()?.len()) {
         return Some(Placement::Cpu);
     }
-    single_nvidia(&devices, &free).then_some(Placement::AutoNvidia)
+    single_nvidia(&devices, free).then_some(Placement::AutoNvidia)
+}
+
+// Only bundled 1.8B models on a single identified NVIDIA device qualify.
+// Ignore the cached Vulkan budget, which can include pageable memory.
+fn batch_slots(free: &str, cpus: usize) -> usize {
+    match (free.trim().parse::<u32>(), cpus) {
+        (Ok(12288..), 24..) => 24,
+        (Ok(10240..), 16..) => 16,
+        (Ok(8192..), 8..) => 8,
+        _ => DEFAULT_SLOTS,
+    }
 }
 enum Placement<'a> {
     Default,
     AutoNvidia,
-    Embeddings(&'a str),
+    Embeddings(&'a str, usize),
     Cpu,
 }
 fn retry_on_cpu(placement: Placement<'_>, exited: Option<ExitStatus>, stderr: &str) -> bool {
@@ -557,14 +717,51 @@ fn retry_on_cpu(placement: Placement<'_>, exited: Option<ExitStatus>, stderr: &s
         && OOM.is_match(stderr)
 }
 impl Engine {
+    // Cache device enumeration only. Check the current memory budget later
+    // when we actually load weights. This never starts an inference server.
     pub fn alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        match &mut self.process {
+            Some(process) => matches!(process.child.try_wait(), Ok(None)),
+            None => self
+                .server
+                .compact
+                .as_ref()
+                .is_some_and(|local| local.alive()),
+        }
     }
     pub fn launch(root: &Path, gen: &AtomicU64, id: u64) -> Result<Self> {
-        Self::launch_model(root, gen, id, Config::default().model_name())
+        Self::launch_model(
+            root,
+            gen,
+            id,
+            Config::default().installed(root).model_name(),
+        )
     }
     pub fn launch_model(root: &Path, gen: &AtomicU64, id: u64, model: &str) -> Result<Self> {
         let dir = root.join("models").join("hunyuan-engine");
+        if model == crate::compact::NAME || model.eq_ignore_ascii_case(crate::compact::FILE) {
+            if gen.load(Ordering::Acquire) != id {
+                return Err("已停止".into());
+            }
+            let local = crate::compact::Local::load(dir, gen, id)?;
+            return Ok(Self {
+                process: None,
+                server: Server {
+                    compact: Some(local),
+                    closing: None,
+                    generation: None,
+                    http: Arc::new(Mutex::new(None)),
+                    model: model.to_owned(),
+                    slots: crate::compact::MAX_BATCH,
+                    token: String::new(),
+                    host: String::new(),
+                    port: 0,
+                    path: String::new(),
+                    tls: false,
+                    direct: true,
+                },
+            });
+        }
         let weights = match model {
             "Hy-MT2-1.8B" | "Hy-MT3-1.8B" => format!("{model}-Q4_K_M.gguf"),
             file if valid_gguf(file) => file.to_owned(),
@@ -578,20 +775,60 @@ impl Engine {
         let bundled = matches!(model, "Hy-MT2-1.8B" | "Hy-MT3-1.8B");
         let mut placement = Placement::Default;
         if bundled && std::env::var_os("LLAMA_ARG_DEVICE").is_none() {
-            if let Some(devices) = probe_gpu(&dir, gen, id) {
-                placement = nvidia_placement(&devices, &dir.join(&weights), gen, id)
+            // Device enumeration and querying the current driver budget are
+            // independent. Do both off the UI thread and only at model load.
+            let (devices, free) = std::thread::scope(|scope| {
+                let query =
+                    std::thread::Builder::new().spawn_scoped(scope, || driver_memory(gen, id));
+                let devices = probe_gpu(&dir, gen, id);
+                let free = match query {
+                    Ok(job) => job.join().unwrap_or_default(),
+                    Err(_) => driver_memory(gen, id),
+                };
+                (devices, free.unwrap_or_default())
+            });
+            if let Some(devices) = devices {
+                placement = nvidia_placement(&devices, &dir.join(&weights), &free)
                     .unwrap_or(Placement::Default);
                 if matches!(placement, Placement::Cpu) {
                     return Self::start_server(&dir, gen, id, model, &weights, Placement::Cpu);
                 }
                 if let Some(device) = select_embedding_device(&devices) {
+                    if matches!(placement, Placement::AutoNvidia)
+                        && [
+                            "LLAMA_ARG_KV_UNIFIED",
+                            "LLAMA_ARG_KV_UNIFIED_PER_SLOT",
+                            "LLAMA_ARG_N_PARALLEL",
+                        ]
+                        .iter()
+                        .all(|k| std::env::var_os(k).is_none())
+                    {
+                        let slots = batch_slots(
+                            &free,
+                            std::thread::available_parallelism().map_or(1, usize::from),
+                        );
+                        // Older bundled servers may lack unified KV support.
+                        // Retry with the original arguments on any failure.
+                        if slots > DEFAULT_SLOTS {
+                            if let Ok(engine) = Self::start_server(
+                                &dir,
+                                gen,
+                                id,
+                                model,
+                                &weights,
+                                Placement::Embeddings(&device, slots),
+                            ) {
+                                return Ok(engine);
+                            }
+                        }
+                    }
                     if let Ok(engine) = Self::start_server(
                         &dir,
                         gen,
                         id,
                         model,
                         &weights,
-                        Placement::Embeddings(&device),
+                        Placement::Embeddings(&device, DEFAULT_SLOTS),
                     ) {
                         return Ok(engine);
                     }
@@ -629,10 +866,17 @@ impl Engine {
             return Err("本机服务初始化失败。".into());
         }
         let token = bytes.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        let slots = match placement {
+            Placement::Embeddings(_, capacity) => capacity,
+            _ => DEFAULT_SLOTS,
+        };
         let server = Server {
+            compact: None,
             closing: None,
+            generation: None,
             http: Arc::new(Mutex::new(None)),
             model: model.into(),
+            slots,
             token,
             host: "127.0.0.1".into(),
             port,
@@ -641,7 +885,7 @@ impl Engine {
             direct: true,
         };
         let mut cmd = Command::new(dir.join("llama-server.exe"));
-        if let Placement::Embeddings(device) = placement {
+        if let Placement::Embeddings(device, _) = placement {
             // Avoid keeping a second, file-backed copy of all uploaded weights
             // resident on Windows. Leave context and precision unchanged.
             cmd.args([
@@ -653,6 +897,13 @@ impl Engine {
         } else if matches!(placement, Placement::Cpu) {
             cmd.args(["--device", "none"]);
         }
+        if slots > DEFAULT_SLOTS {
+            cmd.args([
+                "--kv-unified",
+                "--kv-unified-per-slot",
+                &CONTEXT_PER_SLOT.to_string(),
+            ]);
+        }
         let threads = recommended_threads(
             std::thread::available_parallelism()
                 .map(|n| n.get())
@@ -661,6 +912,9 @@ impl Engine {
         .to_string();
         let mut child = cmd
             .current_dir(dir)
+            // The two-thread cap in main is for OCR. The CPU backend in
+            // llama-server also uses OpenMP and inherits it unless overridden.
+            .env("OMP_THREAD_LIMIT", &threads)
             .args([
                 "--model",
                 weights,
@@ -673,9 +927,9 @@ impl Engine {
                 "--api-key",
                 &server.token,
                 "--parallel",
-                "4",
+                &slots.to_string(),
                 "--ctx-size",
-                "6144",
+                &(slots * CONTEXT_PER_SLOT).to_string(),
                 "--cache-ram",
                 "0",
                 "--batch-size",
@@ -699,31 +953,8 @@ impl Engine {
             .spawn()
             .map_err(|_| "未能启动本机翻译。请检查模型目录。")?;
         let stderr_tail = child.stderr.take().map(spawn_stderr_tail);
-        let job = unsafe {
-            let j = CreateJobObjectW(null(), null());
-            let mut l: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
-            l.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            if j.is_null()
-                || SetInformationJobObject(
-                    j,
-                    JobObjectExtendedLimitInformation,
-                    (&l as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                    size_of_val(&l) as u32,
-                ) == 0
-                || AssignProcessToJobObject(j, child.as_raw_handle()) == 0
-            {
-                if !j.is_null() {
-                    CloseHandle(j);
-                }
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("无法管理本机翻译进程。".into());
-            }
-            OwnedHandle::from_raw_handle(j)
-        };
         let mut e = Self {
-            child,
-            _job: job,
+            process: Some(supervise(child)?),
             server,
         };
         let start = Instant::now();
@@ -736,9 +967,19 @@ impl Engine {
                     return Ok(e);
                 }
             }
-            sleep(Duration::from_millis(120));
+            // Bundled models normally become ready within the first few
+            // seconds. Back off for slow disks and large custom models.
+            let delay = if start.elapsed() < Duration::from_secs(2) {
+                20
+            } else {
+                120
+            };
+            sleep(Duration::from_millis(delay));
         }
-        let exited = e.child.try_wait().ok().flatten();
+        let exited = e
+            .process
+            .as_mut()
+            .and_then(|p| p.child.try_wait().ok().flatten());
         if exited.is_some() {
             sleep(Duration::from_millis(30));
         }
@@ -760,6 +1001,58 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_stream_needs_a_complete_finish_and_never_returns_partial_text() {
+        let start=": ping\r\n\r\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n";
+        let first = "data: {\"choices\":[{\"delta\":{\"content\":\"不要\"}}]}\n\n";
+        let last="data: {\"choices\":[{\"delta\":{\"content\":\"关闭。\"},\"finish_reason\":\"stop\"}]}\r\n\r\n";
+        let end = "data: [DONE]\r\n";
+        let full = [start, first, last, end].concat();
+        let parsed = stream_result(full.as_bytes()).unwrap();
+        assert_eq!(parsed["choices"][0]["message"]["content"], "不要关闭。");
+        assert_eq!(
+            stream_result(full.replace("stop", "length").as_bytes()).unwrap()["choices"][0]
+                ["finish_reason"],
+            "length"
+        );
+        for malformed in [
+            start.to_owned(),
+            [start, first, end].concat(),
+            [first, last].concat(),
+            [first, end, last, end].concat(),
+            [last, first, end].concat(),
+            [first, "data: {\"error\":\"failed\"}\n", last, end].concat(),
+            [first, "data: {\"choices\":[{}]}\n", last, end].concat(),
+            full.replace("stop", "content_filter"),
+            full.replace("\"index\":0", "\"index\":1"),
+            full.replace("\"不要\"", "42"),
+            full.replace("不要", "不要\n"),
+        ] {
+            assert!(
+                stream_result(malformed.as_bytes()).is_err(),
+                "{malformed:?}"
+            );
+        }
+        assert!(stream_result(&[255, 254]).is_err());
+    }
+    #[test]
+    fn old_requests_hold_their_original_generation() {
+        let mut server = Server::remote(&Config {
+            url: "http://127.0.0.1:1/v1".into(),
+            model: "sample".into(),
+            ..Config::default()
+        })
+        .unwrap();
+        let epoch = Arc::new(AtomicU64::new(1));
+        assert!(server.generation.is_none());
+        server.bind_local_job(epoch.clone(), 1);
+        let first = server.clone();
+        epoch.store(2, Ordering::Release);
+        server.bind_local_job(epoch, 2);
+        assert!(!server.superseded());
+        assert!(first.superseded());
+        assert_eq!(first.chat(serde_json::json!({})).unwrap_err(), "已停止");
+    }
     #[test]
     fn cpu_retry_requires_an_unambiguous_nvidia_device() {
         let gpu = "Available devices:\r\n  Vulkan0: NVIDIA RTX (8192 MiB, 7100 MiB free)\r\n";
@@ -785,7 +1078,7 @@ mod tests {
         ));
         for other in [
             Placement::Default,
-            Placement::Embeddings("Vulkan0"),
+            Placement::Embeddings("Vulkan0", DEFAULT_SLOTS),
             Placement::Cpu,
         ] {
             assert!(!retry_on_cpu(other, failed, oom));
@@ -819,6 +1112,25 @@ mod tests {
         for report in ["", "N/A", "484\n12000", "0 MiB", "13000"] {
             assert!(!low_vram(report, bytes));
         }
+    }
+    #[test]
+    fn extra_slots_require_driver_headroom_and_cpu_capacity() {
+        for report in ["", "N/A", "12288\n14000", "16384 MiB", "8191", "-1"] {
+            assert_eq!(batch_slots(report, 32), 4);
+        }
+        assert_eq!(batch_slots("8192", 7), 4);
+        assert_eq!(batch_slots("8192", 8), 8);
+        assert_eq!(batch_slots("13100", 12), 8);
+        assert_eq!(batch_slots(" 10240\r\n", 16), 16);
+        assert_eq!(batch_slots("12287", 32), 16);
+        assert_eq!(batch_slots("12288", 24), 24);
+        assert_eq!(batch_slots("32000", 64), 24);
+        let remote = Config {
+            url: "https://example.com/v1".into(),
+            model: "remote".into(),
+            ..Default::default()
+        };
+        assert_eq!(Server::remote(&remote).unwrap().slots, DEFAULT_SLOTS);
     }
     #[test]
     fn only_offload_on_supported_devices_with_headroom() {

@@ -1,0 +1,23 @@
+#version 460
+#extension GL_GOOGLE_include_directive: require
+#include "common.glsl"
+
+#define QBITS 4
+#define LEVEL (1<<(QBITS-1))
+const uint pitch=uint(8*QBITS+4);
+layout(local_size_x=256) in;
+void main(){
+ uint t=gl_WorkGroupID.y,b=gl_WorkGroupID.x,i=gl_LocalInvocationID.x;
+ uint col=b*256u+i;
+ if(col<1024u){
+   uint start=64u+t*1024u;
+   uint meta=host[start];
+   if(col<=1u+(meta>>17u))temp[t*stride+16384u+col]=uintBitsToFloat(host[start+col]);
+ }
+uint a=(host[t]>>2u)+b*pitch;
+ uint lane=i&31u;
+ uint k=i>>5u;
+ int v=int((weights[a+lane]>>(4u*k))&15u);
+ vec2 d=unpackHalf2x16(weights[a+pitch-4u+(k>>1u)]);
+ temp[t*stride+b*256u+i]=float(v-LEVEL)*d[k&1u];
+}

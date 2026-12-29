@@ -1,0 +1,25 @@
+#version 460
+#extension GL_GOOGLE_include_directive: require
+#include "common.glsl"
+
+layout(local_size_x=128) in;
+layout(set=0,binding=1,std430) buffer Pairs{uvec4 pairs[];};
+void main(){
+ uint lane=gl_SubgroupInvocationID;
+ uint j=gl_WorkGroupID.x*4u+gl_SubgroupID;
+ uint k=gl_WorkGroupID.y;
+ uint tg=gl_WorkGroupID.z;
+ uint src=p[0]+(tg*16u+(lane>>2u))*stride+k*256u+(lane&3u)*64u+j;
+ uint idx=64u*stride/4u+((tg*24u+k)*16u+j)*32u+lane;
+ // The final tile can be short. Inactive columns never read a prior sentence.
+ uint t=tg*16u+(lane>>2u);
+ uvec4 outv=uvec4(0u);
+ if(t<p[1]){
+    outv.xy=uvec2(packHalf2x16(vec2(temp[src],temp[src+16u])),packHalf2x16(vec2(temp[src+32u],temp[src+48u])));
+ }
+ if(t+8u<p[1]){
+    src+=stride*8u;
+    outv.zw=uvec2(packHalf2x16(vec2(temp[src],temp[src+16u])),packHalf2x16(vec2(temp[src+32u],temp[src+48u])));
+ }
+ pairs[idx]=outv;
+}

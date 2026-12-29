@@ -1,0 +1,47 @@
+#version 460
+#extension GL_GOOGLE_include_directive: require
+#include "common.glsl"
+// One subgroup per Q6_K block. Fit a signed scale to each 32-value row
+// by minimizing squared error over five candidate quantizers.
+#define QBITS 4
+#define LEVEL (1<<(QBITS-1))
+const uint pitch=uint(8*QBITS+4);
+layout(local_size_x=128) in;
+layout(set=0,binding=0,std430) buffer Out{uint dst[];};
+void main(){
+    uint i=gl_SubgroupInvocationID;
+    uint b=gl_WorkGroupID.x*4u+gl_SubgroupID;
+    uint a=b*210u;
+    float scale=unpackHalf2x16(host[(a+208u)>>2u]>>((a&2u)*8u)).x;
+    uint origin=p[0]+b*pitch;
+    uint val=0u;
+    float sc=0.;
+    for(uint j=0;j<8;j++){
+        uint hi=u8h(a+128u+(j>>2u)*32u+i);
+        uint lo=u8h(a+((j>>2u)*2u+(j&1u))*32u+i);
+        int v=int(((lo>>((j&2u)*2u))&15u)|(((hi>>((j&3u)*2u))&3u)<<4u))-32;
+        int factor=bitfieldExtract(int(u8h(a+192u+j*2u+(i>>4u))),0,8);
+        float x=float(v*factor)*scale;
+        float hiVal=subgroupMax(x),loVal=subgroupMin(x);
+        float m=abs(loVal)>=abs(hiVal)?loVal:hiVal;
+        float s=m==0.?1.:m/(-LEVEL);
+        float inv=1./s;
+        float best=-1.;
+        for(int k=-1;k<=3;k++){
+            float t=inv*(1.+0.05*float(k));
+            float q=clamp(roundEven(x*t),float(-LEVEL),float(LEVEL-1));
+            float ab=subgroupAdd(x*q);
+            float bb=max(1.,subgroupAdd(q*q));
+            if(ab*ab>best*bb && ab!=0.){
+                s=ab/bb;
+                best=ab*s;
+            }
+        }
+        uint q=uint(int(clamp(roundEven(x/s),float(-LEVEL),float(LEVEL-1)))+LEVEL);
+        val|=(q&15u)<<(4u*j);
+        if(i==j)sc=s;
+    }
+    dst[origin+i]=val;
+    uint pack=packHalf2x16(vec2(subgroupShuffle(sc,i*2u&31u),subgroupShuffle(sc,(i*2u+1u)&31u)));
+    if(i<4u)dst[origin+pitch-4u+i]=pack;
+}

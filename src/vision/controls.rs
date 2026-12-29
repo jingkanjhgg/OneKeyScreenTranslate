@@ -112,9 +112,22 @@ fn without_icon(f: &Frame, line: &Line, confirm: impl FnOnce(Area, &str) -> bool
     None
 }
 
-fn graphic(f: &Frame, line: &Line) -> bool {
+pub(super) fn graphic(f: &Frame, line: &Line) -> bool {
     let s = &line.text;
     let (_, _, w, h) = line.rect;
+    if (14..=60).contains(&h)
+        && w <= 2 * h
+        && w >= h
+        && (2..=3).contains(&s.len())
+        && s.bytes().all(|c| c.is_ascii_uppercase())
+    {
+        // Short acronyms inside a coloured disk are often a misread icon.
+        // Only request verification when the fill has long solid runs.
+        // The OCR box can lie inside the disk. Sample its surroundings
+        // instead of treating the fill as the background.
+        let surroundings = f.color((line.rect.0, line.rect.1 - h / 2, w, h * 2));
+        return solid_shape(f, line.rect, surroundings, (w / 3).max(6), true);
+    }
     (9..=64).contains(&h)
         && w <= 3 * h
         && s.chars().count() <= 6
@@ -161,6 +174,169 @@ fn segmented_bar(f: &Frame, (x, y, w, h): Area) -> bool {
     count >= 5 && width * 2 >= w
 }
 
+// A row of solid progress segments can consume more than a page of text
+// in the multilingual recognizer. Remove only the verified solid shapes
+// from the OCR buffer, leaving the original image and adjacent labels intact.
+pub(super) fn hide_graphics(f: &Frame, gray: &mut [u8]) {
+    let (_, _, w, h) = f.area;
+    if w < 160 || h < 12 || i64::from(w) * i64::from(h) > 2_500_000 {
+        return;
+    }
+    let w = w as usize;
+    let h = h as usize;
+    for y in (3..h - 2).step_by(4) {
+        let row = &f.data[4 * y * w..4 * (y + 1) * w];
+        let (mut x, mut first, mut end, mut width, mut count) = (0, 0, 0, 0, 0);
+        for next in 1..=w {
+            if next < w && row[next * 4..next * 4 + 3] == row[next * 4 - 4..next * 4 - 1] {
+                continue;
+            }
+            let span = next - x;
+            if (10..=144).contains(&span) {
+                if (18..=64).contains(&span) && x > 0 && next < w {
+                    clear_grid_icon(f, gray, y, x, span);
+                }
+                if span != width || !(1..=12).contains(&(x - end)) {
+                    if count >= 5 {
+                        clear_meter(f, gray, y, first, end, width);
+                    }
+                    first = x;
+                    width = span;
+                    count = 0;
+                }
+                count += 1;
+                end = next;
+            }
+            x = next;
+        }
+        if count >= 5 {
+            clear_meter(f, gray, y, first, end, width);
+        }
+    }
+}
+
+// The four uniform tiles of a launcher icon can generate several spurious
+// words. Verify the entire square, including its border, before ignoring it.
+fn clear_grid_icon(f: &Frame, gray: &mut [u8], y: usize, left: usize, side: usize) {
+    let w = f.area.2 as usize;
+    let h = f.area.3 as usize;
+    let pixel = |x: usize, y: usize| &f.data[4 * (y * w + x)..4 * (y * w + x) + 3];
+    let fill = pixel(left, y);
+    let bg = pixel(left - 1, y);
+    if fill[0].max(fill[1]).max(fill[2]) - fill[0].min(fill[1]).min(fill[2]) < 56
+        || pixel(left + side, y) != bg
+    {
+        return;
+    }
+    let mid = left + side / 2;
+    let mut top = y;
+    while top > 0 && y - top < side && pixel(mid, top - 1) == fill {
+        top -= 1;
+    }
+    if top == 0
+        || top + side >= h
+        || pixel(mid, top + side) != bg
+        || pixel(mid, top + side - 1) != fill
+    {
+        return;
+    }
+    // Find the inset and tile size along the diagonal. Only a centered
+    // two-by-two grid with a visible gap qualifies.
+    let color = |i| pixel(left + i, top + i);
+    let Some(inset) = (side / 6..side / 3 + 1).find(|&i| color(i) == bg) else {
+        return;
+    };
+    let Some(end) = (inset + 1..=side / 2).find(|&i| color(i) == fill) else {
+        return;
+    };
+    if end - inset < 3 || end * 2 >= side || side - end * 2 > side / 5 {
+        return;
+    }
+    let tile = |i: usize| (inset..end).contains(&i.min(side - 1 - i));
+    for x in left - 1..=left + side {
+        if pixel(x, top - 1) != bg || pixel(x, top + side) != bg {
+            return;
+        }
+    }
+    for v in 0..side {
+        if pixel(left - 1, top + v) != bg || pixel(left + side, top + v) != bg {
+            return;
+        }
+        let mut corner = 0;
+        if v.min(side - 1 - v) < side / 5 {
+            while corner < side / 5 && pixel(left + corner, top + v) == bg {
+                corner += 1;
+            }
+        }
+        for u in 0..side {
+            let cutout = u.min(side - 1 - u) < corner || tile(u) && tile(v);
+            if pixel(left + u, top + v) != if cutout { bg } else { fill } {
+                return;
+            }
+        }
+    }
+    let base = gray[y * w + left - 1];
+    for v in top..top + side {
+        gray[v * w + left..v * w + left + side].fill(base);
+    }
+}
+
+fn clear_meter(f: &Frame, gray: &mut [u8], y: usize, left: usize, right: usize, span: usize) {
+    let w = f.area.2 as usize;
+    let h = f.area.3 as usize;
+    let pixel = |x: usize, y: usize| &f.data[4 * (y * w + x)..4 * (y * w + x) + 3];
+    let x = left + span / 2;
+    let fg = pixel(x, y);
+    let (mut top, mut bottom) = (y, y + 1);
+    while top > 0 && y - top < 26 && pixel(x, top - 1) == fg {
+        top -= 1;
+    }
+    while bottom < h && bottom - y < 26 && pixel(x, bottom) == fg {
+        bottom += 1;
+    }
+    let height = bottom - top;
+    if top == 0 || bottom == h || !(4..=26).contains(&height) || span < 2 * height {
+        return;
+    }
+    let mid = top + height / 2;
+    let mut start = left;
+    let mut end = right;
+    while start > 0 && left - start < height && pixel(start - 1, mid) == fg {
+        start -= 1;
+    }
+    while end < w && end - right < height && pixel(end, mid) == pixel(right - 1, mid) {
+        end += 1;
+    }
+    let rect = (
+        start as i32,
+        top as i32,
+        (end - start) as i32,
+        height as i32,
+    );
+    if !segmented_bar(f, rect) {
+        return;
+    }
+    let bg = pixel(start, top - 1);
+    // Every column must be a flat fill (possibly rounded at the ends)
+    // on a continuous background. Reject signs, digits and overlays.
+    for u in start..end {
+        let color = pixel(u, mid);
+        if pixel(u, top - 1) != bg || pixel(u, bottom) != bg {
+            return;
+        }
+        for v in top..bottom {
+            let p = pixel(u, v);
+            if p != bg && p != color {
+                return;
+            }
+        }
+    }
+    let fill = gray[(top - 1) * w + start];
+    for v in top..bottom {
+        gray[v * w + start..v * w + end].fill(fill);
+    }
+}
+
 pub(super) fn filter_icons(reader: &mut Reader, f: &Frame, lines: &mut Vec<Line>) {
     let mut budget = 6;
     lines.retain_mut(|line| {
@@ -186,7 +362,7 @@ pub(super) fn filter_icons(reader: &mut Reader, f: &Frame, lines: &mut Vec<Line>
             return false;
         }
         let (_, _, w, h) = line.rect;
-        if budget > 0 && !s.is_ascii() && graphic(f, line) {
+        if budget > 0 && graphic(f, line) {
             budget -= 1;
             return reader.focus_text(f, line.rect, Focus::Native).as_deref() == Some(s.as_str());
         }
@@ -442,6 +618,36 @@ mod tests {
     }
 
     #[test]
+    fn ignore_verified_grids_without_losing_text_or_touching_source() {
+        let mut f = Frame {
+            area: (0, 0, 200, 64),
+            data: vec![255; 200 * 64 * 4],
+        };
+        let blue = [232, 120, 26, 255];
+        fill(&mut f, (9, 8, 32, 32), blue);
+        for x in [17, 26] {
+            for y in [16, 25] {
+                fill(&mut f, (x, y, 7, 7), [255; 4]);
+            }
+        }
+        fill(&mut f, (43, 10, 3, 23), [0; 4]);
+        let raster = |f: &Frame| f.data.chunks_exact(4).map(|p| p[1]).collect::<Vec<_>>();
+        let mut gray = raster(&f);
+        let original = f.data.clone();
+        hide_graphics(&f, &mut gray);
+        assert_eq!(f.data, original);
+        assert!(gray
+            .chunks_exact(200)
+            .all(|row| row[..43].iter().all(|&v| v == 255)));
+        assert_eq!(gray[10 * 200 + 43], 0);
+        // A stroke joining two blocks invalidates the shape.
+        fill(&mut f, (23, 22, 1, 6), [255; 4]);
+        let mut protected = raster(&f);
+        hide_graphics(&f, &mut protected);
+        assert_eq!(protected, raster(&f));
+    }
+
+    #[test]
     fn recoverable_labels_allow_known_slash_pairs_but_reject_paths() {
         for label in ["Yes/No", "Play/Pause", "ON/OFF", "Save & Close"] {
             assert!(is_label(label, 1), "{label}");
@@ -537,6 +743,17 @@ mod tests {
             fill(&mut f, (x, 12, 26, 10), [105, 47, 10, 255]);
         }
         assert!(segmented_bar(&f, r));
+        let original = f.data.clone();
+        let mut gray: Vec<_> = f.data.chunks_exact(4).map(|p| p[1]).collect();
+        hide_graphics(&f, &mut gray);
+        assert!(gray.iter().all(|&v| v == 255));
+        assert_eq!(f.data, original);
+        // A label or tick overlaid on the segments must not be painted out.
+        fill(&mut f, (142, 13, 1, 6), [0, 0, 0, 255]);
+        let mut protected: Vec<_> = f.data.chunks_exact(4).map(|p| p[1]).collect();
+        hide_graphics(&f, &mut protected);
+        assert_eq!(protected[15 * 320 + 142], 0);
+        f.data = original;
         for x in (10..290).step_by(8) {
             fill(&mut f, (x, 12, 2, 10), [255; 4]);
         }
@@ -548,6 +765,12 @@ mod tests {
             area: (0, 0, 120, 60),
             data: vec![255; 120 * 60 * 4],
         };
+        let short = sample((10, 8, 36, 24), "AB");
+        assert!(!graphic(&f, &short));
+        fill(&mut f, short.rect, [40, 90, 213, 255]);
+        assert!(graphic(&f, &short));
+        assert!(!graphic(&f, &sample(short.rect, "ABC1")));
+        f.data.fill(255);
         for l in [
             sample((8, 8, 16, 14), "ト 3"),
             sample((8, 8, 104, 40), "ーーアー"),

@@ -2,7 +2,7 @@
 
 Read foreign-language web pages in Simplified Chinese. This Windows app places translated text over the original text, checks for changes while scrolling, and lets you switch back to the source. The user interface is in Chinese.
 
-**[Download Windows x64 (v2.2.5)](https://github.com/jingkanjhgg/OneKeyScreenTranslate/releases/download/v2.2.5/QiyuanTranslate-2.2.5-windows-x64.zip)** · [Releases and checksums](https://github.com/jingkanjhgg/OneKeyScreenTranslate/releases) · [中文](README.md) · [Build from source](CONTRIBUTING.md)
+**[Download Windows x64 (v2.3.0)](https://github.com/jingkanjhgg/OneKeyScreenTranslate/releases/download/v2.3.0/QiyuanTranslate-2.3.0-windows-x64.zip)** · [Releases and checksums](https://github.com/jingkanjhgg/OneKeyScreenTranslate/releases) · [中文](README.md) · [Build from source](CONTRIBUTING.md)
 
 > **Upgrading**  Exit the old app from its tray menu. Keep your existing model files in `models/hunyuan-engine/`. Start `启元翻译.exe` to reuse your settings. See the [changelog](CHANGELOG.md).
 
@@ -11,12 +11,12 @@ Read foreign-language web pages in Simplified Chinese. This Windows app places t
 ## Quick start
 
 1. Extract the entire Windows archive to a writable folder on Windows 10 version 2004 or later. Keep all files together.
-2. Run `Download-MT2.cmd` once to download and verify the default local model from Tencent on Hugging Face. This requires about 1.13 GB. Alternatively, download [MT2](https://huggingface.co/tencent/Hy-MT2-1.8B-GGUF/resolve/a0c709d9fac510f2c807aa3af52872340dc37a4a/Hy-MT2-1.8B-Q4_K_M.gguf) manually into `models/hunyuan-engine/` and keep the original filename. Remote or self-hosted API users can skip this step.
+2. Choose one local model. For a compatible NVIDIA GPU, run `Download-Compact.cmd` to try Compact (462 MB). Otherwise run `Download-MT2.cmd` for the standard model (1.13 GB). Each script verifies the download. See [model files and checksums](docs/models.md) for manual installation. Users of an API can skip the model download.
 3. Open a page in its original language. Run `启元翻译.exe` and click **开始翻译** (Start). Scroll and pause briefly. Click **停止翻译** (Stop) on the control bar when done.
 
-In 2.2.3 and later, turn on **远程显示** (Remote display) to see translations on a remote desktop. The app remembers this setting. Screen recordings and screen sharing can also show the translations and the **看全文** (Full text) window. Starting with 2.2.4, the app filters the overlay only from its own OCR input. Remote viewers can still see the translation during each scan. If Windows cannot filter the overlay, turn off Remote display or use **只翻一块** (Region). This setting does not change the translation service.
+Turn on **远程显示** (Remote display) to see translations on a remote desktop. The app remembers this setting. Screen recordings and screen sharing can also show the translations and the **看全文** (Full text) window. The app filters the overlay only from its own OCR input. Remote viewers can still see the translation during each scan. If Windows cannot filter the overlay, turn off Remote display or use **只翻一块** (Region). This setting does not change the translation service.
 
-Starting with 2.2.1, click **改快捷键** or press Ctrl + K on the home screen to change a shortcut. Select the current key, press a new key and click **保存**. A single global key also triggers while you type.
+Click **改快捷键** or press Ctrl + K on the home screen to change a shortcut. Select the current key, press a new key and click **保存**. A single global key also triggers while you type.
 
 Closing the home screen keeps shortcuts active in the notification area. Open the app again to stop screen translation and return to the home screen. Click **退出** to quit, or use **更多 → 退出启元翻译** in compact mode.
 
@@ -29,6 +29,14 @@ Closing the home screen keeps shortcuts active in the notification area. Open th
 | Ctrl + Alt + L | Read the full translation |
 
 In **设置 → 外文种类** (Settings → Source language), select automatic detection or choose English, Japanese, Korean, German, French or Spanish. The output is Simplified Chinese.
+
+Compact uses the Tencent Hy-MT2 1.25-bit checkpoint and a local Vulkan worker. With only the Compact file installed, the default profile selects it automatically. When both MT2 files are present, choose **本机轻量** in Settings. Compact requires a compatible NVIDIA Vulkan driver. If the GPU check fails, install and select standard MT2. Compact has no CPU fallback.
+
+## Reading English and Japanese
+
+Frequent English controls, counters and progress messages can be translated immediately. Nearby labels help resolve short words. Your glossary takes priority. Select Japanese explicitly when automatic detection skips kanji-only labels. Check small prices and key combinations against the source.
+
+In the manual editor, the built-in model can load locally while you type. Translation starts when you click Translate. An unused preload is released after an idle period. The first request may still take longer. Rapid scrolling and partially obscured text may cause missed lines.
 
 ## Bring your own model
 

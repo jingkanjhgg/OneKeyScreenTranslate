@@ -1,0 +1,27 @@
+#version 460
+#extension GL_GOOGLE_include_directive: require
+#include "common.glsl"
+
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#define MAT(T,M,N,USE) coopmat<T,gl_ScopeSubgroup,M,N,gl_MatrixUse##USE>
+
+layout(local_size_x=32) in;
+shared float16_t x[512];
+shared float y[512];
+void main(){
+ uint i=gl_LocalInvocationID.x;
+ for(uint j=i;j<512;j+=32){x[j]=float16_t(j);y[j]=float(j);}
+ barrier();
+ MAT(float16_t,16,16,A) a;
+ MAT(float16_t,16,16,B) b;
+ MAT(float,16,16,Accumulator) c;
+ coopMatLoad(a,x,0,16,gl_CooperativeMatrixLayoutRowMajor);
+ coopMatLoad(b,x,0,16,gl_CooperativeMatrixLayoutRowMajor);
+ coopMatLoad(c,y,0,16,gl_CooperativeMatrixLayoutRowMajor);
+ for(uint j=0;j<a.length();j++)host[i*32+j]=uint(a[j]);
+ for(uint j=0;j<b.length();j++)host[i*32+8+j]=uint(b[j]);
+ for(uint j=0;j<c.length();j++)host[i*32+16+j]=uint(c[j]);
+}

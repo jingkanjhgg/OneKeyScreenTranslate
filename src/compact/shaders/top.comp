@@ -1,0 +1,26 @@
+#version 460
+#extension GL_GOOGLE_include_directive: require
+#include "common.glsl"
+
+layout(local_size_x=256) in;
+shared float v[8];
+shared uint ids[8];
+void main(){
+ uint i=gl_LocalInvocationID.x,t=gl_WorkGroupID.x;
+ float best=-3e38;
+ uint id=0xffffffffu;
+ for(uint j=i;j<p[0];j+=256u){
+    uint o=t*stride+4096u+j*2u;
+    float x=temp[o];
+    if(x>best){best=x;id=floatBitsToUint(temp[o+1u]);}
+ }
+ float hi=subgroupMax(best);
+ uint picked=subgroupMin(hi==best?id:0xffffffffu);
+ if(gl_SubgroupInvocationID==0u){v[gl_SubgroupID]=hi;ids[gl_SubgroupID]=picked;}
+ barrier();
+ if(i==0u){
+    uint k=0u;
+    for(uint j=1u;j<8u;j++){if(v[j]>v[k]||(v[j]==v[k]&&ids[j]<ids[k]))k=j;}
+    host[2u*t]=ids[k];host[2u*t+1u]=floatBitsToUint(v[k]);
+ }
+}

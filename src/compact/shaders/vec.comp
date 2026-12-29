@@ -1,0 +1,43 @@
+#version 460
+#extension GL_GOOGLE_include_directive: require
+#include "common.glsl"
+
+// Decode two rows per subgroup. A single lane consumes 64 ternary
+// weights and sixteen packed dot products with the same activation.
+
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x=128) in;
+const uint pattern[32]=uint[32](0x01010100u,0x01ff0100u,0xff010100u,0xffff0100u,0x01010001u,0x01ff0001u,0xff010001u,0xffff0001u,0x01000101u,0x0100ff01u,0xff000101u,0xff00ff01u,0x00010101u,0x0001ff01u,0x00ff0101u,0x00ffff01u,0xffffff00u,0xff01ff00u,0x01ffff00u,0x0101ff00u,0xffff00ffu,0xff0100ffu,0x01ff00ffu,0x010100ffu,0xff00ffffu,0xff0001ffu,0x0100ffffu,0x010001ffu,0x00ffffffu,0x00ff01ffu,0x0001ffffu,0x000101ffu);
+void main(){
+ uint lane=gl_SubgroupInvocationID;
+ uint r=gl_WorkGroupID.x*4u+gl_SubgroupID;
+ uint row=(r>>3u)*16u+(r&7u);
+ uint t=(r&7u)*4u+(lane&3u);
+ uint left=(r>>3u)*p[3]*8u;
+ int book=int(pattern[lane]);
+ vec2 sum=vec2(0);
+ for(uint k=0;k<p[3];k++){
+    uint tile=p[0]+(left+k*8u+(lane>>2u))*168u;
+    uint lo=weights[tile+t],hi=weights[tile+32u+t];
+    uint lo2=weights[tile+64u+t],hi2=weights[tile+96u+t];
+    uint sig=weights[tile+128u+t];
+    vec2 scale=unpackHalf2x16(weights[tile+160u+(r&7u)]);
+    uint g=k*32u+lane;
+    uint src=stride+16u*g;
+    ivec2 acc=ivec2(0);
+    [[unroll]] for(int j=0;j<16;j++){
+        uint q0=(((j<8?lo:hi)>>(4*(j&7)))&15u)|(((sig>>j)&1u)<<4u);
+        uint q1=(((j<8?lo2:hi2)>>(4*(j&7)))&15u)|(((sig>>(j+16))&1u)<<4u);
+        int x=floatBitsToInt(temp[src+j]);
+        acc.x+=dotPacked4x8EXT(subgroupShuffle(book,q0),x);
+        acc.y+=dotPacked4x8EXT(subgroupShuffle(book,q1),x);
+    }
+    sum+=vec2(acc)*scale*temp[stride+2048u+g];
+ }
+ vec2 s=subgroupAdd(sum);
+ if(lane==0u){
+    temp[p[2]+row]=s.x;
+    temp[p[2]+row+8u]=s.y;
+ }
+}

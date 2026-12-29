@@ -18,12 +18,13 @@ pub const NAMES: [&str; 7] = [
     "法语",
     "西班牙语",
 ];
-pub const MODES: [&str; 5] = [
+pub const MODES: [&str; 6] = [
     "本机翻译（推荐，混元 2）",
     "自定义接口（通用对话模型）",
     "自定义接口（混元等翻译模型）",
     "本机翻译（备用，混元 3）",
     "本机翻译（自选 GGUF 翻译模型）",
+    "本机轻量（混元 2，462 MB，试用）",
 ];
 pub const ACTIONS: [&str; 5] = ["toggle", "region", "window", "hide", "read"];
 pub const DEFAULT: [&str; 5] = [
@@ -161,11 +162,30 @@ impl Config {
             && self.key == other.key
     }
     pub fn local(&self) -> bool {
-        matches!(self.mode, 0 | 3 | 4)
+        matches!(self.mode, 0 | 3 | 4 | 5)
+    }
+    pub fn bundled(&self) -> bool {
+        matches!(self.mode, 0 | 3 | 5)
+    }
+    pub fn compact(&self) -> bool {
+        self.mode == 5
+    }
+    pub fn installed(mut self, root: &std::path::Path) -> Self {
+        if self.mode == 0 {
+            let dir = root.join("models").join("hunyuan-engine");
+            if !dir.join("Hy-MT2-1.8B-Q4_K_M.gguf").is_file()
+                && dir.join(crate::compact::FILE).is_file()
+            {
+                self.mode = 5;
+            }
+        }
+        self
     }
     pub fn model_name(&self) -> &str {
         if self.mode == 4 {
             &self.gguf
+        } else if self.mode == 5 {
+            crate::compact::NAME
         } else if self.mode == 3 {
             "Hy-MT3-1.8B"
         } else {
@@ -187,6 +207,7 @@ impl Config {
             Some("hunyuan") => 2,
             Some("alternate") => 3,
             Some("gguf") => 4,
+            Some("compact") => 5,
             _ => 0,
         };
         c.lang = LANG.iter().position(|&l| l == read("source")).unwrap_or(0);
@@ -237,7 +258,7 @@ impl Config {
             ("source", LANG[self.lang]),
             (
                 "profile",
-                ["local", "custom", "hunyuan", "alternate", "gguf"][self.mode],
+                ["local", "custom", "hunyuan", "alternate", "gguf", "compact"][self.mode],
             ),
         ] {
             put(k, v)?

@@ -1,8 +1,15 @@
 use crate::{config::Config, engine::Server, Result};
 mod english;
+mod japanese;
+mod nearby;
+mod relations;
+pub(crate) use nearby::{resolve as nearby_meaning, Meaning};
+mod status;
+mod written;
 use regex::Regex;
 use serde_json::{json, Value};
 use std::{
+    cell::OnceCell,
     collections::{BTreeMap, HashMap},
     sync::LazyLock,
 };
@@ -20,24 +27,7 @@ fn latin(c: char) -> bool {
 pub(crate) fn has_latin_pair(text: &str) -> bool {
     text.chars().filter(|&c| latin(c)).nth(1).is_some()
 }
-// Han-only labels are ambiguous. Only recognize complete, distinctive UI
-// labels here, never an arbitrary Chinese sentence containing those words.
-fn japanese_label(text: &str) -> Option<&'static str> {
-    if text.len() > 32 || text.is_ascii() {
-        return None;
-    }
-    Some(match text.split_whitespace().collect::<String>().as_str() {
-        "検索" => "搜索",
-        "設定" => "设置",
-        "変更" => "更改",
-        "確認" => "确认",
-        "選択" => "选择",
-        "読込" => "加载",
-        "ログイン" | "ﾛｸﾞｲﾝ" => "登录",
-        "キャンセル" | "ｷｬﾝｾﾙ" => "取消",
-        _ => return None,
-    })
-}
+
 fn mixed_control(text: &str) -> Option<(&str, &str)> {
     let (label, value) = text.split_once([':', '：'])?;
     let tail = value.trim();
@@ -54,6 +44,9 @@ fn mixed_control(text: &str) -> Option<(&str, &str)> {
     ui_label(&key(tail))?;
     Some((&text[..text.len() - value.trim_start().len()], tail))
 }
+pub(crate) fn japanese_control(text: &str, lang: usize) -> bool {
+    matches!(lang, 0 | 2) && japanese::label(text, lang == 2).is_some()
+}
 pub fn foreign(text: &str, lang: usize) -> bool {
     if text.chars().any(kana) {
         return lang == 0 || lang == 2;
@@ -64,7 +57,7 @@ pub fn foreign(text: &str, lang: usize) -> bool {
     if chinese(text) {
         return (lang <= 1 && mixed_control(text).is_some())
             || (lang == 2 && !looks_simplified_chinese_prose(text))
-            || (lang == 0 && japanese_label(text).is_some());
+            || (lang == 0 && japanese_control(text, lang));
     }
     (!matches!(lang, 2 | 3) && has_latin_pair(text))
         || (lang == 0
@@ -144,6 +137,50 @@ fn strip_thousands_commas(s: &str) -> String {
 }
 fn values(text: &str) -> Vec<String> {
     let normalized = canonical(text);
+    // 11:59 PM and 晚上11:59 agree. Keep the period in the key so an
+    // accidental AM translation or an unqualified clock is still rejected.
+    static EVENING: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"晚上[ \t]*(0?[7-9]|1[01])([:点时])").unwrap());
+    let normalized = EVENING.replace_all(&normalized, "下午$1$2");
+    // Compare 午前/午後 and the translated Chinese time without dropping
+    // the period, hour or minutes, or rewriting model input and file names.
+    static ASIAN_CLOCK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(午前|午後|上午|下午)[ \t]*([0-9]{1,2})[ \t]*[時时]").unwrap()
+    });
+    let normalized = ASIAN_CLOCK.replace_all(&normalized, |c: &regex::Captures| {
+        let period = match &c[1] {
+            "午前" => "上午",
+            "午後" => "下午",
+            _ => &c[1],
+        };
+        format!("{period}{}点", &c[2])
+    });
+    // Compare a written price and a currency symbol on the same basis.
+    // Keep the original input for prompts, masking and glossary lookup.
+    // "pounds" alone may be a weight. A qualified dollar (e.g. Canadian
+    // dollars) must not be consumed as a plain dollar amount.
+    static PRICES: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)\b([0-9]+(?:[.,][0-9]+)*)[ \t]+",
+            r"((?:u\.?s\.? )?dollars?|usd|euros?|eur|british pounds?|pounds? sterling|gbp)\b"
+        ))
+        .unwrap()
+    });
+    let normalized = PRICES.replace_all(&normalized, |c: &regex::Captures| {
+        let start = c.get(0).unwrap().start();
+        if normalized[..start]
+            .trim_end()
+            .ends_with(['$', '€', '£', '¥'])
+        {
+            return c[0].to_owned();
+        }
+        let symbol = match c[2].as_bytes()[0].to_ascii_lowercase() {
+            b'e' => '€',
+            b'b' | b'p' | b'g' => '£',
+            _ => '$',
+        };
+        format!("{symbol}{}", &c[1])
+    });
     let mut v = VALUES
         .find_iter(&normalized)
         .map(|m| {
@@ -210,7 +247,7 @@ fn canonical(text: &str) -> String {
     static MONEY: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"([0-9][0-9,.]*[0-9]|[0-9])\s*(美元|欧元|英镑)").unwrap());
     static PERCENT: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)(\d+(?:[.,]\d+)?)\s+percent\b").unwrap());
+        LazyLock::new(|| Regex::new(r"(?i)(\d+(?:[.,]\d+)?)\s+per[ \t]*cent\b").unwrap());
     static QUARTER: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)\b(?:a|one)[ -]quarter[ -](?:percentage[ -])?point\b").unwrap()
     });
@@ -278,11 +315,18 @@ fn canonical(text: &str) -> String {
         .into_owned()
 }
 fn key(s: &str) -> String {
-    let text = s
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase();
+    let mut compact = String::with_capacity(s.len());
+    for word in s.split_whitespace() {
+        if !compact.is_empty() {
+            compact.push(' ');
+        }
+        compact.push_str(word);
+    }
+    if compact.is_ascii() {
+        compact.make_ascii_lowercase();
+        return compact;
+    }
+    let text = compact.to_lowercase();
     if text.chars().any(|c| matches!(c, 'ａ'..='ｚ')) {
         return text
             .chars()
@@ -396,10 +440,61 @@ fn repository(lines: &[crate::vision::Line]) -> bool {
         ) || (t.starts_with("pull requests") && COUNT.is_match(&t))
     })
 }
+// Page-wide hints are shared by all rows in this one preview or final pass.
+// They must never survive a navigation or a change to the OCR results.
+#[derive(Default)]
+pub struct PageContext<'a> {
+    lines: &'a [crate::vision::Line],
+    repository: OnceCell<bool>,
+    news: OnceCell<bool>,
+    computing: OnceCell<bool>,
+}
+impl<'a> PageContext<'a> {
+    pub fn new(lines: &'a [crate::vision::Line]) -> Self {
+        Self {
+            lines,
+            ..Self::default()
+        }
+    }
+    fn repository(&self) -> bool {
+        *self.repository.get_or_init(|| repository(self.lines))
+    }
+    pub fn fixed_line(&self, index: usize, cfg: &Config) -> Option<String> {
+        let b = &self.lines[index];
+        if !b.translated.is_empty() {
+            return Some(glossary(&b.text, cfg).unwrap_or_else(|| b.translated.clone()));
+        }
+        counted_action_on(self, index, cfg)
+            .or_else(|| contextual_on(self, index, cfg).map(str::to_owned))
+    }
+}
+// Only detach a trailing, self-contained progress indicator. The complete
+// action and destination are still the cache key for the translated part.
+pub fn screen_source<'a>(text: &'a str, cfg: &Config) -> &'a str {
+    if !text.ends_with("%)") || !cfg.local() || cfg.lang > 1 || !cfg.glossary.trim().is_empty() {
+        return text;
+    }
+    static TRANSFER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)^((?:copying|moving|uploading|downloading|syncing|synchronizing|installing|",
+            r"extracting|backing up|restoring|transferring|importing|exporting|compressing)",
+            r"(?: [a-z]+(?:-[a-z]+)*){1,14}) \((?:100|[1-9]?[0-9])%\)$"
+        ))
+        .unwrap()
+    });
+    TRANSFER
+        .captures(text)
+        .and_then(|c| c.get(1))
+        .map_or(text, |m| m.as_str())
+}
+#[cfg(test)]
 pub fn counted_action(lines: &[crate::vision::Line], index: usize, cfg: &Config) -> Option<String> {
-    let text = lines[index].text.trim();
+    counted_action_on(&PageContext::new(lines), index, cfg)
+}
+fn counted_action_on(page: &PageContext, index: usize, cfg: &Config) -> Option<String> {
+    let text = page.lines[index].text.trim();
     let c = COUNT.captures(text)?;
-    if !repository(lines)
+    if !page.repository()
         || cfg
             .glossary
             .lines()
@@ -423,11 +518,16 @@ pub fn counted_action(lines: &[crate::vision::Line], index: usize, cfg: &Config)
         c.get(2).or_else(|| c.get(3))?.as_str()
     ))
 }
+#[cfg(test)]
 pub fn contextual(
     lines: &[crate::vision::Line],
     index: usize,
     cfg: &Config,
 ) -> Option<&'static str> {
+    contextual_on(&PageContext::new(lines), index, cfg)
+}
+fn contextual_on(page: &PageContext, index: usize, cfg: &Config) -> Option<&'static str> {
+    let lines = page.lines;
     let here = &lines[index];
     let word = key(&here.text);
     if cfg
@@ -437,7 +537,7 @@ pub fn contextual(
     {
         return None;
     }
-    if repository(lines) {
+    if page.repository() {
         if word.starts_with("- ") && word.contains(':') {
             return Some("");
         }
@@ -503,17 +603,19 @@ pub fn contextual(
             | "arts"
             | "us"
             | "uk"
-    ) && lines.iter().any(|l| {
-        matches!(
-            key(&l.text).as_str(),
-            "news"
-                | "go to full site"
-                | "world"
-                | "npr"
-                | "bbc news"
-                | "us & canada"
-                | "bbc verify"
-        )
+    ) && *page.news.get_or_init(|| {
+        lines.iter().any(|l| {
+            matches!(
+                key(&l.text).as_str(),
+                "news"
+                    | "go to full site"
+                    | "world"
+                    | "npr"
+                    | "bbc news"
+                    | "us & canada"
+                    | "bbc verify"
+            )
+        })
     }) {
         return Some(match word.as_str() {
             "space" => "太空",
@@ -619,21 +721,23 @@ pub fn contextual(
         "current view" if on_page(&["folders", "files", "explorer"]) => return Some("当前视图"),
         _ => {}
     }
-    let computing = lines.iter().any(|b| {
-        let s = b.text.to_ascii_lowercase();
-        [
-            "programming",
-            "rustlings",
-            "compiler",
-            "python",
-            "rustc",
-            "package manager",
-            "javascript",
-            "software",
-            "source code",
-        ]
-        .iter()
-        .any(|m| s.contains(m))
+    let computing = *page.computing.get_or_init(|| {
+        lines.iter().any(|b| {
+            let s = b.text.to_ascii_lowercase();
+            [
+                "programming",
+                "rustlings",
+                "compiler",
+                "python",
+                "rustc",
+                "package manager",
+                "javascript",
+                "software",
+                "source code",
+            ]
+            .iter()
+            .any(|m| s.contains(m))
+        })
     });
     if computing
         && !cfg
@@ -732,6 +836,9 @@ pub fn contextual(
     }
 }
 pub fn glossary(text: &str, config: &Config) -> Option<String> {
+    if config.glossary.is_empty() {
+        return None;
+    }
     let s = key(text);
     let mut fallback = None;
     for line in config.glossary.lines() {
@@ -809,11 +916,57 @@ pub fn known(text: &str, config: &Config) -> Option<String> {
         return Some(text.into());
     }
     if matches!(config.lang, 0 | 2) {
-        if let Some(label) = japanese_label(text) {
-            return Some(label.into());
+        if !text.is_ascii()
+            && (config.glossary.is_empty()
+                || !config
+                    .glossary
+                    .lines()
+                    .filter_map(|l| l.split('=').map(str::trim).next())
+                    .any(|k| !k.is_empty() && text.contains(k)))
+        {
+            if let Some(label) = japanese::label(text, config.lang == 2) {
+                return Some(label.into());
+            }
+            if config.local() {
+                if let Some(result) =
+                    japanese::quantity(text.trim()).or_else(|| japanese::notice(text.trim()))
+                {
+                    return Some(result);
+                }
+            }
         }
     }
     if config.lang <= 1 && config.glossary.trim().is_empty() {
+        if config.local() {
+            if let Some(value) = status::label(text, &s) {
+                return Some(value);
+            }
+            if !text.contains(['\n', '\r']) {
+                if let Some(value) = english::booking_deadline(&s)
+                    .or_else(|| english::valid_from(&s))
+                    .or_else(|| relations::adjustment(&s))
+                    .or_else(|| english::missed_departure(&s))
+                {
+                    return Some(value);
+                }
+            }
+        }
+        // A short versioned product name has no translatable words. Keeping
+        // it intact avoids two model calls that only drop the article.
+        static MODEL: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"^(?:The )?[A-Z]{2,8}-\d+(?:\.\d+)+(?: [A-Z][a-z]{2,12})?$").unwrap()
+        });
+        if MODEL.is_match(text.trim())
+            && !text.rsplit(' ').next().is_some_and(|w| {
+                ui_label(&w.to_ascii_lowercase()).is_some()
+                    || matches!(
+                        w,
+                        "Error" | "Guide" | "Manual" | "Tutorial" | "Review" | "Model"
+                    )
+            })
+        {
+            return Some(text.into());
+        }
         if let Some((n, unit)) = countdown(&s) {
             return Some(format!("还剩 {n} {unit}"));
         }
@@ -856,6 +1009,9 @@ pub fn known(text: &str, config: &Config) -> Option<String> {
 }
 fn ui_label(s: &str) -> Option<&'static str> {
     if let Some(result) = match s {
+        "you" => Some("你"),
+        "how to start" => Some("如何开始"),
+        "how it works" => Some("工作原理"),
         "add" => Some("添加"),
         "edit" => Some("编辑"),
         "go to definition" => Some("转到定义"),
@@ -1124,7 +1280,9 @@ fn terms(text: &str, g: &str) -> Vec<(String, String)> {
     for (phrase, available) in inventory(&lower) {
         add(phrase, if available { "有货" } else { "缺货" });
     }
+    relations::hints(&lower, &mut add);
     english::hints(&lower, &mut add);
+    japanese::hints(&lower, &mut add);
     if lower.contains("only if") {
         add("only if", "只有")
     }
@@ -1210,8 +1368,20 @@ fn terms(text: &str, g: &str) -> Vec<(String, String)> {
         add("sending", "发送");
         add("send", "发送");
         if [
-            "email", "message", "send", "sent", "sending", "unsent", "online", "offline",
-            "discard", "close", "save", "saved", "folder",
+            "email",
+            "message",
+            "send",
+            "sent",
+            "sending",
+            "unsent",
+            "online",
+            "offline",
+            "discard",
+            "close",
+            "save",
+            "saved",
+            "folder",
+            "attachment",
         ]
         .iter()
         .any(|k| word_at(&lower, k))
@@ -1492,40 +1662,38 @@ fn terms(text: &str, g: &str) -> Vec<(String, String)> {
     out
 }
 fn acceptable(source: &str, target: &str, refs: &[(String, String)]) -> bool {
-    if target.trim().is_empty() || roles(source) != roles(target) {
+    if japanese::reversed_exclusion(source, target) {
         return false;
     }
-    let src = values(source);
-    let dst = values(target);
-    if src != dst {
-        // A time expressed in words may become a digit in Chinese. Match only that same hour.
-        let mut with_hours = src;
-        let normalized = source.to_ascii_lowercase();
-        for (i, word) in [
-            "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
-            "eleven", "twelve",
-        ]
-        .iter()
-        .enumerate()
-        {
-            if normalized.contains(&format!("from {word} until"))
-                || normalized.contains(&format!("at {word} o'clock"))
-            {
-                with_hours.push((i + 1).to_string())
+    if target.trim().is_empty() {
+        return false;
+    }
+    let limits = roles(source);
+    let output_limits = roles(target);
+    if limits != output_limits
+        && !(output_limits.is_empty() && japanese::matching_bound(source, target, &limits))
+    {
+        return false;
+    }
+    // Worded opening hours may be translated with Arabic numerals.
+    // Check the entire interval before comparing all other values.
+    let hours = english::until_noon(source, target);
+    let (src, dst) = match hours {
+        Some(Ok(rest)) => {
+            let pair = (values(source), values(&rest));
+            // The interval has already consumed both written times.
+            if pair.0 != pair.1 {
+                return false;
             }
+            pair
         }
-        if normalized.contains("until noon") {
-            if let Some(v) = dst
-                .iter()
-                .find(|n| matches!(n.as_str(), "12" | "中午12点" | "中午12:00"))
-            {
-                with_hours.push(v.clone())
-            }
-        }
-        with_hours.sort();
-        if with_hours != dst {
-            return false;
-        }
+        Some(Err(())) => return false,
+        None => (values(source), values(target)),
+    };
+    match written::scaled_price(source, target, &src, &dst) {
+        Some(false) => return false,
+        None if src != dst && !written::equivalent(source, target, &src, &dst) => return false,
+        _ => {}
     }
     let s = source.to_lowercase();
     if s.contains("killed in ") && (target.contains("地铁杀害") || target.contains("地铁杀死"))
@@ -1597,6 +1765,10 @@ fn acceptable(source: &str, target: &str, refs: &[(String, String)]) -> bool {
     }
     if word_at(&s, "except")
         && !(target.contains('除') && target.contains('外'))
+        // A clause such as "，除了标红的两个" also marks an exception.
+        // A substring check would accept 删除了 or 移除了 as proof.
+        && !target.split(['，',',','；',';','。']).any(|part|
+            part.trim().strip_prefix("除了").is_some_and(|v|v.chars().any(char::is_alphanumeric)))
         && ![
             "例外",
             "除去",
@@ -1623,6 +1795,9 @@ fn acceptable(source: &str, target: &str, refs: &[(String, String)]) -> bool {
         && !s.contains("-only")
         && !target.contains(['仅', '只', '才', '限'])
         && !target.contains("唯一")
+        && !(s.matches("only").count() == 1
+            && ((s.contains(", only to ") && target.contains('却'))
+                || (s.contains("can only wonder") && target.contains("不禁"))))
     {
         return false;
     }
@@ -1648,9 +1823,18 @@ fn acceptable(source: &str, target: &str, refs: &[(String, String)]) -> bool {
     }
     let negated = target.contains(['不', '未', '无', '莫', '禁', '勿', '没'])
         || target.starts_with('别')
-        || ["请别", "千万别", "先别", "，别", "。别", "避免"]
-            .iter()
-            .any(|w| target.contains(w))
+        || [
+            "请别",
+            "千万别",
+            "先别",
+            "，别",
+            "。别",
+            "避免",
+            "并非",
+            "绝非",
+        ]
+        .iter()
+        .any(|w| target.contains(w))
         || (s.contains(" until ") && target.contains('才'));
     if !negated
         && [
@@ -1672,6 +1856,14 @@ fn acceptable(source: &str, target: &str, refs: &[(String, String)]) -> bool {
         return false;
     }
     if s.contains(" unless ")
+        && !target
+            .split_once(['，', ','])
+            .is_some_and(|(condition, consequence)| {
+                ["如果没有", "若没有", "如未", "若未", "如果未"]
+                    .iter()
+                    .any(|v| condition.contains(v))
+                    && consequence.contains(['不', '无', '没', '勿', '未'])
+            })
         && ![
             "除非",
             "否则",
@@ -1699,11 +1891,28 @@ fn acceptable(source: &str, target: &str, refs: &[(String, String)]) -> bool {
         return false;
     }
     if !refs.iter().all(|(k, v)| {
+        if v == "不停靠" && matches!(k.as_str(), "停まりません" | "止まりません") {
+            return japanese::negative_stop(target);
+        }
         word_at(target, v)
             || (k == v
                 && matches!(v.as_str(), "Shift" | "Ctrl" | "Alt")
                 && word_at(&target.to_ascii_lowercase(), &v.to_ascii_lowercase()))
             || (k == "attached" && v == "附加" && target.contains("附件"))
+            || (v == "不包含"
+                && k.starts_with("含まれ")
+                && [
+                    "不包括",
+                    "不含",
+                    "未包含",
+                    "未包括",
+                    "不计入",
+                    "另计",
+                    "另收",
+                    "另付",
+                ]
+                .iter()
+                .any(|q| target.contains(q)))
             || (k == "only if" && v == "只有" && target.contains("仅当"))
             || (v == "有货"
                 && inventory(&k.to_ascii_lowercase()).any(|(_, a)| a)
@@ -1779,7 +1988,9 @@ fn acceptable(source: &str, target: &str, refs: &[(String, String)]) -> bool {
                 | "restart"
                 | "save"
         );
-    !must || (chinese(&z) && !source.trim().eq_ignore_ascii_case(target.trim()))
+    !must
+        || (chinese(&z) && !source.trim().eq_ignore_ascii_case(target.trim()))
+        || japanese::fully_glossed_exclusion(source, target, refs)
 }
 static TOKEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)ZX\s*(\d+)\s*XZ").unwrap());
 fn mask(s: &str) -> (String, Vec<String>) {
@@ -1858,6 +2069,19 @@ fn tidy(s: String) -> String {
     ).unwrap()
     });
     let s = WAKE.replace(&s, "唤醒${1}的${2}后").into_owned();
+    static FROM_SLEEP: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"在?从((?:睡眠|休眠)(?:一夜|一晚))中唤醒((?:笔记本|平板)?电脑|设备|机器)后")
+            .unwrap()
+    });
+    let s = FROM_SLEEP.replace(&s, "唤醒${1}的${2}后").into_owned();
+    static NOTICE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^([^，。！？；\n]{0,20})在直至另行通知之前([^，。！？；\n]{1,28})([。！]?)$")
+            .unwrap()
+    });
+    let s = NOTICE.replace(&s, "$1$2，直至另行通知$3").into_owned();
+    static EVENING: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"下午[ \t]*(0?[7-9]|1[01])([:点时])").unwrap());
+    let s = EVENING.replace_all(&s, "晚上$1$2").into_owned();
     // Remove stray spaces around Chinese punctuation. Preserve newlines,
     // Latin word boundaries, and spaces between numbers and units.
     if !s.contains(' ') || !chinese(&s) {
@@ -1932,6 +2156,19 @@ fn local_input(source: &str) -> String {
         return s;
     }
     let input = canonical(source);
+    if let Some(input) = relations::clarify_route(&input) {
+        return input;
+    }
+    if input
+        .to_ascii_lowercase()
+        .contains("get off before boarding")
+    {
+        static BOARD: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?i)\bget off before boarding([.!?]?)$").unwrap());
+        return BOARD
+            .replace(&input, "get off before getting on$1")
+            .into_owned();
+    }
     static ATTACHMENT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)^only (files? [\w ,%<>.µ-]+) can be attached([.!]?)$").unwrap()
     });
@@ -1971,7 +2208,32 @@ fn hy(server: &Server, source: &str, refs: &[(String, String)]) -> Result<String
             {
                 canonical(source)
             } else {
-                local_input(source)
+                let adjusted = if refs.is_empty() {
+                    english::compare_hours(source).or_else(|| relations::clarify(source))
+                } else {
+                    None
+                };
+                adjusted
+                    .or_else(|| {
+                        if refs
+                            .iter()
+                            .any(|(k, _)| word_at(&k.to_ascii_lowercase(), "hold"))
+                        {
+                            None
+                        } else {
+                            english::reserve_seat(source)
+                        }
+                    })
+                    .unwrap_or_else(|| local_input(source))
+            };
+            let input = if input.contains("送料込みの")
+                && refs.iter().any(|(k, v)| k == "送料" && v == "运费")
+            {
+                input
+                    .replace("送料込みの金額", "送料を含む合計金額")
+                    .replace("送料込みの価格", "送料を含む価格")
+            } else {
+                input
             };
             (input, vec![])
         };
@@ -1994,14 +2256,24 @@ fn hy(server: &Server, source: &str, refs: &[(String, String)]) -> Result<String
         } else {
             format!("参考下面的翻译：\n{}\n\n", rules.join("\n"))
         };
-        let prompt = if round == 0 && !source.chars().any(|c| kana(c) || matches!(c, '가'..='힣'))
-        {
+        let prompt = if round == 0 && japanese::casual_comparison(source) {
+            format!("{prefix}请将以下文本翻译为简体中文。注意翻译的风格要严格符合【日常生活口语，准确传达原意，符合中文表达习惯，避免生硬的直译】\n\n{text}")
+        } else if round == 0 && !source.chars().any(|c| kana(c) || matches!(c, '가'..='힣')) {
             format!("{prefix}请将以下文本翻译为简体中文。注意翻译的风格要严格符合【用自然流畅的现代汉语，按上下文理解多义词和习语。保留原意、否定、条件、数字、单位和专名。只输出译文】\n\n{text}")
         } else {
             format!("{prefix}将以下文本翻译为简体中文，注意只需要输出翻译后的结果，不要额外解释：\n\n{text}")
         };
         let raw=server.chat(json!({"model":server.model,"messages":[{"role":"user","content":prompt}],"stream":false,"temperature":0,"max_tokens":(text.chars().count()*2+32).clamp(64,1024)}))?;
         let answer = news_location(source, include_last_day(source, tidy(unmask(raw, &kept))));
+        let answer = english::strict_age(answer, refs);
+        let answer = if refs.iter().any(|(k, v)| k == "out of paper" && v == "缺纸") {
+            static PAPER: LazyLock<Regex> = LazyLock::new(|| {
+                Regex::new(r"(打印机|复印机)(?:的)?纸(?:张)?(?:已经|已)?用完了([。！!]?)$").unwrap()
+            });
+            PAPER.replace(&answer, "$1缺纸了$2").into_owned()
+        } else {
+            answer
+        };
         if acceptable(source, &answer, refs) {
             return Ok(answer);
         }
@@ -2040,12 +2312,12 @@ fn indexed(raw: &str, len: usize) -> BTreeMap<usize, String> {
     }
     out
 }
-// Only the local llama-server has four dedicated slots. Refill an idle slot
-// immediately instead of waiting for the longest sentence in the previous batch.
+// Match actual local server capacity. Refill each slot independently.
 pub fn stream_local(
     server: &Server,
     cfg: &Config,
     inputs: &[String],
+    head_start: bool,
     cancel: impl Fn() -> bool + Sync,
     mut publish: impl FnMut(String, Result<String>),
 ) {
@@ -2055,8 +2327,25 @@ pub fn stream_local(
     };
     let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {
-        let (tx, rx) = mpsc::channel();
-        for _ in 0..inputs.len().min(4) {
+        let (tx, rx) = mpsc::channel::<(usize, Result<String>)>();
+        let first_group = if inputs.first().is_some_and(|s| s.chars().count() <= 48) {
+            1
+        } else {
+            2
+        };
+        for worker in 0..inputs.len().min(server.slots) {
+            if cancel() {
+                return;
+            }
+            if head_start && worker == first_group {
+                // Never serialize the full batch behind a long first line.
+                if let Ok((i, result)) = rx.recv_timeout(std::time::Duration::from_millis(80)) {
+                    if cancel() {
+                        return;
+                    }
+                    publish(inputs[i].clone(), result);
+                }
+            }
             let tx = tx.clone();
             let next = &next;
             let cancel = &cancel;
@@ -2161,6 +2450,17 @@ pub fn batch(server: &Server, cfg: &Config, inputs: &[String]) -> Result<HashMap
 mod tests {
     use super::*;
     #[test]
+    fn versioned_product_alone_is_not_a_failed_translation() {
+        let mut config = Config::default();
+        let model = "The XYZ-4.2 Nova";
+        assert_eq!(known(model, &config).as_deref(), Some(model));
+        for text in ["The XYZ-4.2 Guide", "The XYZ-4.2 Nova is available now."] {
+            assert_eq!(known(text, &config), None);
+        }
+        config.glossary = format!("{model}=指定型号");
+        assert_eq!(known(model, &config).as_deref(), Some("指定型号"));
+    }
+    #[test]
     fn file_actions_pagination_and_repository_counts_use_context() {
         let row = |x, t: &str| crate::vision::Line {
             rect: (x, 0, 80, 20),
@@ -2214,6 +2514,35 @@ mod tests {
         assert!(!acceptable("Closes at 5:30 PM.", "5:30 关闭。", &[]));
         assert!(!acceptable("Closes at 5:30 PM.", "上午5:30 关闭。", &[]));
         assert!(acceptable("Closes at 5:30 PM.", "下午 5:30 关闭。", &[]));
+        assert!(acceptable("Closes at 11:30 PM.", "晚上11:30关门。", &[]));
+        assert!(!acceptable("Closes at 11:30 AM.", "晚上11:30关门。", &[]));
+        assert!(!acceptable("Closes at 11:30 PM.", "晚上11:31关门。", &[]));
+        assert_eq!(
+            tidy("会议将在下午7点开始。".into()),
+            "会议将在晚上7点开始。"
+        );
+        let suspended = "All services are suspended until further notice.";
+        let notice = tidy("所有服务在直至另行通知之前暂停。".into());
+        assert_eq!(notice, "所有服务暂停，直至另行通知。");
+        assert!(acceptable(suspended, &notice, &terms(suspended, "")));
+        let range = "Room 7 is open from nine until noon.";
+        for text in [
+            "7号房上午9点到中午开放。",
+            "7号房九点至正午开放。",
+            "7号房从早上 09:00 到中午 12:00 开放。",
+        ] {
+            assert!(acceptable(range, text, &[]), "{text}");
+        }
+        for text in [
+            "7号房从下午9点到中午开放。",
+            "7号房从上午8点到中午开放。",
+            "7号房从九点到晚上开放。",
+            "7号房上午9点开放。",
+            "9号房上午9点至中午开放。",
+            "7号房上午9点到中午12:30开放。",
+        ] {
+            assert!(!acceptable(range, text, &[]), "{text}");
+        }
         assert_eq!(
             local_input("After waking my laptop from sleep overnight, I saw an error."),
             "After waking my laptop following a full night of sleep, I saw an error."
@@ -2262,6 +2591,108 @@ mod tests {
             "电脑睡眠三小时。"
         );
         assert_eq!(tidy("大家都在在线会议中。".into()), "大家都在在线会议中。");
+    }
+    #[test]
+    fn scaled_prices_require_exact_value_sign_and_currency() {
+        let src = "The budget was AUD$12 million.";
+        for ok in ["预算为1,200万澳元。", "预算为12000000澳元。"] {
+            assert!(acceptable(src, ok, &[]), "{ok}");
+        }
+        for no in [
+            "预算为120万澳元。",
+            "预算为1200万加元。",
+            "预算为1200万。",
+            "预算为12美元。",
+            "预算为-1200万澳元。",
+            "预算为1200万澳元和1台。",
+            "预算为1200亿澳元。",
+        ] {
+            assert!(!acceptable(src, no, &[]), "{no}");
+        }
+        assert!(acceptable(
+            "They spent CAD$2 billion.",
+            "他们花了20亿加元。",
+            &[]
+        ));
+        assert!(!acceptable(
+            "They spent $2 billion.",
+            "他们花了20亿加元。",
+            &[]
+        ));
+        assert!(acceptable(
+            "The charge was 12 per cent.",
+            "费用为12%。",
+            &[]
+        ));
+        assert!(!acceptable(
+            "The charge was 12 per cent.",
+            "费用为12。",
+            &[]
+        ));
+    }
+    #[test]
+    fn historical_numbers_need_the_correct_marker() {
+        for (src, ok, bad) in [
+            (
+                "It reopened in the 1960s.",
+                "它在1960年代重新开放。",
+                "它在1960年重新开放。",
+            ),
+            (
+                "It dates from the fifth century.",
+                "它可以追溯到5世纪。",
+                "它可以追溯到15世纪。",
+            ),
+            (
+                "It was built after World War 1.",
+                "它建于第一次世界大战后。",
+                "它建于第二次世界大战后。",
+            ),
+            (
+                "本日は午前8時15分から午前9時45分までです。",
+                "今天是上午8点15分至9点45分。",
+                "今天是上午8点45分至9点15分。",
+            ),
+            ("II型の設備が必要です。", "需要2型设备。", "需要1型设备。"),
+            (
+                "先着順で8人、最大30人を受け入れます。",
+                "按先后顺序接收8人，最多30人。",
+                "按先后顺序接收30人，最多8人。",
+            ),
+        ] {
+            assert!(acceptable(src, ok, &[]), "{ok}");
+            assert!(!acceptable(src, bad, &[]), "{bad}");
+        }
+        assert!(!acceptable(
+            "午前9時15分から午後4時30分までです。",
+            "上午9点15分至4点30分。",
+            &[]
+        ));
+        assert!(!acceptable("AI型の設備です。", "这是1型设备。", &[]));
+    }
+    #[test]
+    fn written_prices_match_only_the_same_amount_and_currency() {
+        for (src, good, bad) in [
+            (
+                "The return fare is 12 dollars.",
+                "返程票价为12美元。",
+                "返程票价为12欧元。",
+            ),
+            (
+                "Pay 1,250.50 euros.",
+                "支付1250.50欧元。",
+                "支付1250.05欧元。",
+            ),
+            ("Balance: -8.75 USD", "余额为-8.75美元", "余额为8.75美元"),
+            ("It costs 4 British pounds.", "价格为4英镑。", "价格为4。"),
+            ("Pay 20 GBP.", "请支付20英镑。", "请支付20美元。"),
+        ] {
+            assert!(acceptable(src, good, &[]), "{src}");
+            assert!(!acceptable(src, bad, &[]), "{src}");
+        }
+        assert_ne!(values("12 Canadian dollars"), values("12美元"));
+        assert_ne!(values("5 pounds of flour"), values("5英镑"));
+        assert_eq!(values("-$10 dollars"), values("-10美元"));
     }
     #[test]
     fn values_guard_paths_shortcuts_and_price_signs() {
@@ -2353,6 +2784,10 @@ mod tests {
     fn protect_exceptions_and_reversed_stock_meanings() {
         let s = "Delete all files except the latest backup.";
         assert!(acceptable(s, "删除除最新备份外的所有文件。", &[]));
+        assert!(acceptable(s, "删除所有文件，除了最新的备份。", &[]));
+        assert!(!acceptable(s, "删除了所有文件，包括最新的备份。", &[]));
+        assert!(!acceptable(s, "移除了所有文件。", &[]));
+        assert!(!acceptable(s, "删除所有文件，除了。", &[]));
         assert!(!acceptable(s, "删除所有文件，包括最新备份。", &[]));
         for s in [
             "This item is no longer out of stock.",
@@ -2769,6 +3204,69 @@ mod tests {
         assert!(!acceptable(s, "最小值为 10 mm，最大值为 5 mm。", &[]));
     }
     #[test]
+    fn numeric_spellings_keep_counts_and_context() {
+        for (a, b) in [
+            (
+                "Thirty-two seats, including eight on deck 4.",
+                "共32个座位，其中8个在4层。",
+            ),
+            (
+                "Twenty percent of 250 users left in late June.",
+                "250名用户中有20%在6月下旬离开。",
+            ),
+            (
+                "Tickets available from November to February.",
+                "11月至2月有票。",
+            ),
+            ("Built on the 9th of April 1912.", "建于1912年4月9日。"),
+            ("A hundred passengers in total.", "乘客合计100人。"),
+            ("At eight o'clock.", "在8点。"),
+            ("第3シードです。", "这是第三号种子。"),
+            ("4人のうち2人でした。", "4人中的两人。"),
+            ("利用方法の1つです。", "这是使用方法之一。"),
+        ] {
+            assert!(acceptable(a, b, &[]), "{a} => {b}");
+        }
+        for (a, b) in [
+            ("Thirty-two seats.", "30个座位。"),
+            ("At eight o'clock.", "9点。"),
+            ("Eight seats.", "8个座位，每个8元。"),
+            ("Eight seats in room 9.", "8号房有8个座位。"),
+            ("Use one 5 MB file.", "使用1个5 KB文件。"),
+            ("Thirty percent.", "30个。"),
+            ("One thousand items.", "1件。"),
+            ("Tickets available until July.", "有效期至7日。"),
+            ("Meet May in the hall.", "5月在大厅见。"),
+            ("Send on 5th February 1975.", "1975年2月6日发送。"),
+            ("第5シードです。", "这是第五十号种子。"),
+            ("2人います。", "十二人。"),
+            ("方法の1つです。", "有一种方法。"),
+            ("2人と2人です。", "两人。"),
+        ] {
+            assert!(!acceptable(a, b, &[]), "{a} => {b}");
+        }
+    }
+    #[test]
+    fn strict_ticket_age_preserves_custom_terms_and_inclusive_limits() {
+        let s = "Children under 9 can enter for free.";
+        let refs = terms(s, "");
+        let fix = |t: &str| english::strict_age(t.into(), &refs);
+        assert_eq!(
+            fix("9岁以下儿童可以免费入场。"),
+            "未满9岁儿童可以免费入场。"
+        );
+        for t in [
+            "19岁以下儿童。",
+            "9岁以下（含9岁）。",
+            "9岁以上儿童。",
+            "19岁至9岁以下。",
+        ] {
+            assert_eq!(fix(t), t);
+        }
+        let user = terms(s, "under 9=不满九周岁");
+        assert_eq!(english::strict_age("9岁以下".into(), &user), "9岁以下");
+    }
+    #[test]
     fn numbers() {
         for (s, t) in [
             ("Save .5 V", "保存 5 V"),
@@ -2821,6 +3319,7 @@ mod tests {
             &server,
             &cfg,
             &["Cancel this".into(), "And this".into()],
+            false,
             || true,
             |_, _| panic!("stale result"),
         );

@@ -1,0 +1,29 @@
+#version 460
+#extension GL_GOOGLE_include_directive: require
+#include "common.glsl"
+
+layout(local_size_x=64) in;
+shared float sub[2];
+void main(){
+ uint meta=floatBitsToUint(temp[gl_WorkGroupID.y*stride+16384u]);
+ uint layer=p[0],pos=meta>>16u,cap=p[2];
+ uint head=gl_WorkGroupID.x,k=gl_LocalInvocationID.x;
+ uint base=gl_WorkGroupID.y*stride;
+ uint idx=base+query+head*128u+k;
+ float a=temp[idx],b=temp[idx+64u];
+ float theta=float(pos)*pow(11158840.,-float(k)/64.);
+ float c=cos(theta),s=sin(theta);
+ vec2 v=vec2(c*a-s*b,c*b+s*a);
+ float tot=subgroupAdd(dot(v,v));
+ if(gl_SubgroupInvocationID==0u)sub[gl_SubgroupID]=tot;
+ barrier();
+ uint norm=layer*layer_size+(head<16u?389248u:43008u)+k;
+ v*=inversesqrt((sub[0]+sub[1])/128.+eps)*vec2(f32w(norm),f32w(norm+64u));
+ if(head<16u){
+    temp[idx]=v.x;temp[idx+64u]=v.y;
+ }else{
+    uint at=(layer*cap+(meta&65535u))*512u+(head-16u)*64u+k;
+    history[at]=packHalf2x16(v);
+    history[at+256u]=packHalf2x16(vec2(temp[idx+512u],temp[idx+576u]));
+ }
+}

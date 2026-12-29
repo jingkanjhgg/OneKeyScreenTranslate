@@ -12,11 +12,13 @@ cargo test --release --locked
 cargo build --release --locked
 ~~~
 
-The executable needs the native libraries and data listed in [third-party components](docs/third-party.md) beside it. The simplest way to get them is to extract the [matching Windows release](https://github.com/jingkanjhgg/OneKeyScreenTranslate/releases/tag/v2.2.5). The build script uses the extracted directory for resources only. It compiles your executable and copies the runtime files into a new directory. It refuses to overwrite an existing output directory. Use a fresh release directory without model files to avoid copying large weights.
+The executable needs the native libraries and data listed in [third-party components](docs/third-party.md) beside it. The simplest way to get them is to extract the [matching Windows release](https://github.com/jingkanjhgg/OneKeyScreenTranslate/releases/tag/v2.3.0). The build script uses the extracted directory for resources only. It compiles your executable and copies the runtime files into a new directory. It refuses to overwrite an existing output directory. Use a fresh release directory without model files to avoid copying large weights.
 
 ~~~powershell
 .\scripts\Build.ps1 -Runtime 'D:\apps\QiyuanTranslate' -Output 'D:\apps\screen-dev'
 ~~~
+
+The interface reads its version from Cargo. When packaging with `-Runtime`, the script also writes Windows file and product version properties to the output copy using `scripts/Set-Version.ps1`. The Cargo build output and the supplied runtime remain untouched.
 
 For the offline smoke test, install the default MT2 model in the new output directory. Use a new log filename each time.
 
@@ -27,6 +29,14 @@ $p.ExitCode
 ~~~
 
 The self-test runs local OCR and translates built-in samples. Exit code 0 means it passed. The `--preview` switch takes an existing empty output directory and checks the app against its built-in sample. Neither check needs a cloud key.
+
+## Compact runtime
+
+The optional Tencent checkpoint is downloaded separately. To test it, use a fresh runtime and pass `-Version compact` to `Get-Model.ps1`. The local worker checks the file and GPU capabilities before inference. The Compact shaders are in `src/compact/shaders`. Normal builds use the bundled SPIR-V. To verify those files with the Windows x64 release of [glslang 16.7.0](https://github.com/KhronosGroup/glslang/releases/tag/16.7.0), run the following command. Omit `-Check` and `-Output` to regenerate the bundled binaries after a shader edit.
+
+~~~powershell
+.\scripts\Build-Shaders.ps1 -Compiler 'D:\tools\glslang.exe' -Check -Output 'D:\apps\check-shaders'
+~~~
 
 ## Code map
 

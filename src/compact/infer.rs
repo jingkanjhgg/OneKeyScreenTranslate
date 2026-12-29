@@ -1,0 +1,371 @@
+//! Runtime for the fixed 32-layer, 2,048-wide dense Hy-MT2 model.
+//! All offsets are specific to the pinned file. STEP metadata at word
+//! 64 in staging follows the 64 input row offsets. Only selected positions
+//! receive a vocabulary projection and only final token IDs return to CPU.
+use super::{
+    gpu::{Compute, R},
+    text::{Text, START},
+};
+use std::{
+    fs::File,
+    io::{Read, Seek},
+    os::windows::fs::FileExt,
+    path::Path,
+};
+const EMB: u64 = 5_098_400;
+const BODY: u64 = 208_072_640;
+const BYTES: usize = 253_788_160;
+const HEAD: usize = BYTES + 8192;
+const ROW: usize = 1680;
+// Each row holds 8 groups of 256 nibbles with eight half scales per group.
+const PACKED: usize = 1152;
+const STRIDE: u32 = 1_982_720;
+const MICRO: usize = 64;
+pub struct Step<'a> {
+    pub id: u32,
+    pub path: &'a [u16],
+    pub sample: bool,
+}
+pub struct Model {
+    pub tok: Text,
+    file: File,
+    g: Compute,
+    vocab: Vec<u32>,
+    base: usize,
+    cap: u32,
+    replay_tokens: u32,
+}
+impl Model {
+    pub fn open(path: &Path, cancelled: impl Fn() -> bool) -> R<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut file = File::options()
+            .read(true)
+            .share_mode(1)
+            .open(path.join(super::FILE))?;
+        let mut check = super::hash::Check::new()?;
+        let tok = Text::load(&mut file, &mut check)?;
+        let mut vocab = tok.candidates();
+        vocab.sort_unstable();
+        let cap = super::SMALL_CONTEXT;
+        // The prompt start marker is used for input only. Its embedding
+        // must never enter the output projection.
+        let start_slot = vocab.len() + super::EXTRA;
+        let n = HEAD + (start_slot + 1) * PACKED;
+        if cancelled() {
+            return Err("已停止".into());
+        }
+        let mut g = Compute::new([
+            n as u64,
+            (MICRO * (17408 + 3072) * 4) as u64,
+            65536 * cap as u64,
+        ])?;
+        macro_rules! kernel {
+            ($name:literal) => {
+                g.pipeline(
+                    $name,
+                    include_bytes!(concat!(
+                        env!("CARGO_MANIFEST_DIR"),
+                        "/src/compact/shaders/spv/",
+                        $name,
+                        ".spv"
+                    )),
+                )?
+            };
+        }
+        kernel!("mapper");
+        kernel!("project");
+        g.check_layout()?;
+        kernel!("activate");
+        kernel!("attn");
+        kernel!("embed");
+        kernel!("fast");
+        kernel!("logits");
+        kernel!("norm");
+        kernel!("prepack");
+        kernel!("q8");
+        kernel!("reorder");
+        kernel!("rope");
+        kernel!("top");
+        kernel!("vec");
+        // Stream rows in file order. Packed Q6_K vectors are read directly
+        // into staging, hashed, then compacted there before uploading.
+        file.read_exact(&mut g.host()[..8192])?;
+        check.add(&g.host()[..8192])?;
+        g.transfer(0, BYTES, 8192)?;
+        let step = g.host().len() / ROW;
+        let mut first = 0;
+        let mut wrote = 0;
+        while first < 120818 {
+            if cancelled() {
+                return Err("已停止".into());
+            }
+            let count = (120818 - first).min(step);
+            let host = g.host();
+            file.read_exact(&mut host[..count * ROW])?;
+            check.add(&host[..count * ROW])?;
+            let mut within = 0;
+            while let Some(&id) = vocab.get(wrote + within) {
+                let local = id as usize - first;
+                if local >= count {
+                    break;
+                }
+                if local != within {
+                    host.copy_within(local * ROW..(local + 1) * ROW, within * ROW)
+                }
+                within += 1;
+            }
+            if within != 0 {
+                pack_rows(&g, wrote, within)?
+            }
+            first += count;
+            wrote += within;
+        }
+        assert_eq!(wrote, vocab.len());
+
+        if file.stream_position()? != BODY {
+            return Err("模型布局不匹配".into());
+        }
+        // Tuples are (offset in 32-bit words, 256-element blocks per row,
+        // rows). A zero block count denotes a raw FP32 norm of the given
+        // byte length. The GPU transposes codes in place of expansion.
+        for layer in 0..32u32 {
+            if cancelled() {
+                return Err("已停止".into());
+            }
+            for (ptr, n, rows) in [
+                (0, 8, 512),
+                (43008, 0, 8704),
+                (45184, 8, 2048),
+                (217216, 8, 2048),
+                (389248, 0, 512),
+                (389376, 8, 512),
+                (432384, 24, 2048),
+                (948480, 8, 6144),
+                (1464576, 0, 8192),
+                (1466624, 8, 6144),
+            ] {
+                let num = if n == 0 { rows } else { rows * n * 42 } as usize;
+                file.read_exact(&mut g.host()[..num])?;
+                check.add(&g.host()[..num])?;
+                let off = layer * STRIDE + ptr;
+                if n == 0 {
+                    g.transfer(0, off as usize * 4, num)?;
+                } else {
+                    let tiles = rows * n / 16;
+                    g.start()?;
+                    g.invoke("reorder", [tiles / 4, 1, 1], &[off, n, tiles]);
+                    g.sync();
+                    g.flush()?;
+                }
+            }
+        }
+        check.verify()?;
+        read_row(&file, START, &mut g.host()[..ROW])?;
+        pack_rows(&g, start_slot, 1)?;
+        Ok(Self {
+            tok,
+            file,
+            g,
+            base: vocab.len(),
+            vocab,
+            cap,
+            replay_tokens: 0,
+        })
+    }
+    pub fn resize(&mut self, cap: u32) -> R<()> {
+        self.replay_tokens = 0;
+        self.g.capacity(cap as u64 * 65536)?;
+        self.cap = cap;
+        Ok(())
+    }
+    pub fn activate(&mut self, mut ids: Vec<u32>) -> R<()> {
+        self.replay_tokens = 0;
+        self.vocab.truncate(self.base);
+        ids.sort_unstable();
+        ids.dedup();
+        ids.retain(|&id| id < 120000 && self.vocab.binary_search(&id).is_err());
+        if ids.len() > super::EXTRA {
+            return Err("vocab capacity".into());
+        }
+        if !ids.is_empty() {
+            for (&id, data) in ids.iter().zip(self.g.host().chunks_exact_mut(ROW)) {
+                read_row(&self.file, id, data)?;
+            }
+            pack_rows(&self.g, self.base, ids.len())?;
+            self.vocab.extend_from_slice(&ids);
+        }
+        Ok(())
+    }
+    pub fn step(&mut self, items: &[Step<'_>]) -> R<Vec<u32>> {
+        let nt = items.len() as u32;
+        if items.is_empty() || items.len() > MICRO {
+            return Err("context".into());
+        }
+        let g = &mut self.g;
+        let mut sampled = Vec::new();
+        for (t, step) in items.iter().enumerate() {
+            let id = step.id;
+            if id >= 120818
+                || step.path.is_empty()
+                || step.path.len() > 1536
+                || step.path.iter().any(|&slot| slot as u32 >= self.cap)
+            {
+                return Err("token or slot".into());
+            }
+            // All prompt tokens were uploaded by activate, and generated
+            // ids come from this very projection. Reuse the resident four-bit
+            // row instead of seeking and uploading 1,680 bytes per token.
+            let slot = if id == START {
+                self.base + super::EXTRA
+            } else {
+                self.vocab[..self.base]
+                    .binary_search(&id)
+                    .or_else(|_| {
+                        self.vocab[self.base..]
+                            .binary_search(&id)
+                            .map(|i| i + self.base)
+                    })
+                    .map_err(|_| "missing embedding")?
+            };
+            let host = g.host();
+            let address = (HEAD + slot * PACKED) as u32;
+            host[4 * t..4 * t + 4].copy_from_slice(&address.to_le_bytes());
+            let offset = 4 * (MICRO + t * 1024);
+            let control =
+                ((*step.path.last().unwrap()) as u32) | ((step.path.len() as u32 - 1) << 16);
+            host[offset..offset + 4].copy_from_slice(&control.to_le_bytes());
+            for (buf, idx) in host[offset + 4..].chunks_exact_mut(2).zip(step.path) {
+                buf.copy_from_slice(&idx.to_le_bytes())
+            }
+            if step.sample {
+                sampled.push(t as u32)
+            }
+        }
+        // The shape, output rows and push constants are identical on
+        // consecutive decode steps of the same width. Reuse only within
+        // this projection and KV layout. Input data is rewritten above.
+        let full = sampled.len() == items.len();
+        if full && self.replay_tokens == nt {
+            g.submit()?;
+        } else {
+            self.replay_tokens = 0;
+            self.record(nt, &sampled, full)?;
+            if full {
+                self.replay_tokens = nt;
+            }
+        }
+        let mut out = Vec::with_capacity(sampled.len());
+        for i in 0..sampled.len() {
+            let host = self.g.host();
+            let idx = u32::from_le_bytes(host[i * 8..i * 8 + 4].try_into().unwrap());
+            let best = f32::from_le_bytes(host[i * 8 + 4..i * 8 + 8].try_into().unwrap());
+            let picked = *self.vocab.get(idx as usize).ok_or("invalid token")?;
+            if !best.is_finite() {
+                return Err("invalid logits".into());
+            }
+            out.push(picked)
+        }
+        Ok(out)
+    }
+    fn record(&self, nt: u32, sampled: &[u32], reusable: bool) -> R<()> {
+        let g = &self.g;
+        let single = nt == 1;
+        let (name, b, div) = if single {
+            ("vec", 1, 8)
+        } else {
+            ("fast", 16, 16)
+        };
+        let prep = |offset, n| {
+            if single {
+                g.invoke("q8", [n, 1, 1], &[offset]);
+            } else {
+                g.invoke("prepack", [4, n / 4, nt.div_ceil(16)], &[offset, nt]);
+            }
+            g.sync();
+        };
+        g.begin(reusable)?;
+        g.invoke("embed", [8, nt, 1], &[nt]);
+        g.sync();
+        for layer in 0..32 {
+            let o = layer * STRIDE;
+            let m = |ptr, from, to, steps, out: u32| {
+                g.invoke(
+                    name,
+                    [out / div, nt.div_ceil(b), 1],
+                    &[o + ptr, from, to, steps, nt],
+                )
+            };
+            g.invoke("norm", [nt, 1, 1], &[o + 43136, (layer != 0) as u32]);
+            g.sync();
+            prep(2048, 32);
+            m(217216, 2048, 4096, 1, 2048);
+            m(0, 2048, 6144, 1, 512);
+            m(389376, 2048, 6656, 1, 512);
+            g.sync();
+            g.invoke("rope", [20, nt, 1], &[layer, 0, self.cap]);
+            g.sync();
+            g.invoke("attn", [16, nt, 1], &[layer, 0, self.cap]);
+            g.sync();
+            prep(7168, 32);
+            m(45184, 7168, 9216, 1, 2048);
+            g.sync();
+            g.invoke("norm", [nt, 1, 1], &[o + 1464576, 1]);
+            g.sync();
+            prep(2048, 32);
+            // The attention intermediates are dead after norm. Reuse their slots
+            // for the two MLP projections, then pack the result before writing residual.
+            m(948480, 2048, 4096, 1, 6144);
+            m(1466624, 2048, 10240, 1, 6144);
+            g.sync();
+            g.invoke("activate", [24, nt, 1], &[nt]);
+            g.sync();
+            prep(4096, 96);
+            m(432384, 4096, 9216, 3, 2048);
+            g.sync();
+        }
+        if !sampled.is_empty() {
+            let count = self.vocab.len() as u32;
+            // Two words per 8 scores, starting at 4096 in a 17408-word row.
+            if sampled.len() > 32 || count > 53248 {
+                return Err("projection".into());
+            }
+            let mut args = [0; 10];
+            args[0] = HEAD as u32;
+            args[1] = count;
+            for (i, &t) in sampled.iter().enumerate() {
+                args[2 + i / 4] |= t << (8 * (i % 4));
+            }
+            let n = count.div_ceil(8);
+            g.invoke("norm", [nt, 1, 1], &[BYTES as u32 / 4, 1]);
+            g.sync();
+            g.invoke("logits", [n, sampled.len() as u32, 1], &args);
+            g.sync();
+            g.invoke("top", [sampled.len() as u32, 1, 1], &[n]);
+        }
+        g.flush()
+    }
+}
+
+// Keep the verified Q6_K file intact. Convert only the active rows on the GPU.
+fn pack_rows(g: &Compute, offset: usize, rows: usize) -> R<()> {
+    g.start()?;
+    g.invoke(
+        "project",
+        [rows as u32 * 2, 1, 1],
+        &[((HEAD + offset * PACKED) / 4) as u32],
+    );
+    g.sync();
+    g.flush()
+}
+fn read_row(file: &File, id: u32, row: &mut [u8]) -> R<()> {
+    let pos = EMB + id as u64 * ROW as u64;
+    let mut written = 0;
+    while written < row.len() {
+        let n = file.seek_read(&mut row[written..], pos + written as u64)?;
+        if n == 0 {
+            return Err("模型词向量不完整".into());
+        }
+        written += n;
+    }
+    Ok(())
+}

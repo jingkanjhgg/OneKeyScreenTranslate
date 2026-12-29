@@ -63,6 +63,7 @@ pub fn browser() -> Option<usize> {
 #[derive(Default)]
 pub struct Page {
     pub lines: Vec<Line>,
+    images: Vec<Area>,
     masks: Vec<Area>,
     bounds: Option<Area>,
     retry_ocr: bool,
@@ -72,6 +73,7 @@ impl Page {
     // Called only after the first direct read disagreed with the frame.
     fn recheck(&mut self, retry: Self, stale: bool) {
         self.lines.clear();
+        self.images.clear();
         if !retry.direct
             || self.bounds != retry.bounds
             || !matches!(self.bounds, Some((_, _, w, h)) if w > 0 && h > 0)
@@ -87,9 +89,59 @@ impl Page {
             }
         } else {
             self.lines = retry.lines;
+            self.images = retry.images;
             self.lines
                 .retain(|line| !self.masks.iter().any(|&m| overlaps(m, line.rect)));
         }
+    }
+    pub fn has_images(&self) -> bool {
+        self.direct && !self.images.is_empty()
+    }
+    // Read the actual visible pixels, never the image name, URL or alt text.
+    // A crop touching an input is unsafe even when the input is transparent.
+    pub fn read_images(
+        &mut self,
+        frame: &Frame,
+        mut read: impl FnMut(Arc<Frame>) -> crate::Result<Vec<Line>>,
+    ) -> crate::Result<()> {
+        if !self.has_images() {
+            return Ok(());
+        }
+        let mut failure = None;
+        for &(x, y, w, h) in &self.images {
+            if self.masks.iter().any(|&m| overlaps(m, (x, y, w, h))) {
+                continue;
+            }
+            let mut data = Vec::with_capacity((w * h * 4) as usize);
+            for j in y..y + h {
+                let start = ((j * frame.area.2 + x) * 4) as usize;
+                data.extend_from_slice(&frame.data[start..start + (w * 4) as usize]);
+            }
+            let crop = Frame {
+                area: (frame.area.0 + x, frame.area.1 + y, w, h),
+                data,
+            };
+            let rows = match read(Arc::new(crop)) {
+                Ok(rows) => rows,
+                Err(reason) => {
+                    failure = Some(reason);
+                    continue;
+                }
+            };
+            for mut line in rows {
+                line.rect.0 += x;
+                line.rect.1 += y;
+                if !self.lines.iter().any(|old| overlaps(old.rect, line.rect)) {
+                    self.lines.push(line);
+                }
+            }
+        }
+        if let Some(reason) = failure {
+            if self.lines.is_empty() {
+                return Err(reason);
+            }
+        }
+        Ok(())
     }
     pub fn protect(&self, frame: &mut Arc<Frame>) {
         let Some((left, top, w, h)) = self.bounds else {
@@ -272,6 +324,13 @@ fn clipped(rect: RECT, f: Area) -> Option<Area> {
     let r = rect.right.min(f.0 + f.2);
     let b = rect.bottom.min(f.1 + f.3);
     (r > x && b > y).then(|| (x - f.0, y - f.1, r - x, b - y))
+}
+fn intersection(a: Area, b: Area) -> Option<Area> {
+    let x = a.0.max(b.0);
+    let y = a.1.max(b.1);
+    let w = (a.0 + a.2).min(b.0 + b.2) - x;
+    let h = (a.1 + a.3).min(b.1 + b.3) - y;
+    (w > 0 && h > 0).then_some((x, y, w, h))
 }
 fn overlaps(a: Area, b: Area) -> bool {
     a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3
@@ -582,6 +641,7 @@ unsafe fn read(ui: &IUIAutomation, handle: usize, f: &Frame, lang: usize) -> Opt
         .ok();
     let mut filter = condition(UIA_TextControlTypeId)?;
     for k in [
+        UIA_ImageControlTypeId,
         UIA_HyperlinkControlTypeId,
         UIA_ButtonControlTypeId,
         UIA_EditControlTypeId,
@@ -611,29 +671,41 @@ unsafe fn read(ui: &IUIAutomation, handle: usize, f: &Frame, lang: usize) -> Opt
     // A partial inspection can still supply validated static text. It must not
     // enable a new pixel read after a stale direct result.
     let mut masks_known = true;
+    let mut missing_field = false;
     let mut candidates = vec![];
     for i in 0..n {
         let el = items.GetElement(i).ok()?;
+        let kind = el.CachedControlType().ok()?;
+        let sensitive = blocked(kind) || el.CachedIsPassword().map_or(true, |v| v.as_bool());
         let Ok(rect) = el.CachedBoundingRectangle() else {
+            missing_field |= sensitive;
             masks_known = false;
             continue;
         };
         if rect.right <= rect.left || rect.bottom <= rect.top {
+            missing_field |= sensitive;
             masks_known = false;
             continue;
         }
         let Some(r) = clipped(rect, f.area) else {
             continue;
         };
-        if blocked(el.CachedControlType().ok()?)
-            || el.CachedIsPassword().map_or(true, |v| v.as_bool())
-        {
+        if sensitive {
             page.masks.push(r);
             continue;
         }
-        if el.CachedControlType().ok()? == UIA_TextControlTypeId
+        if kind == UIA_ImageControlTypeId {
+            if let Some(crop) = intersection(r, viewport) {
+                if crop.2 >= 96 && crop.3 >= 32 {
+                    candidates.push((el, crop, false, true));
+                }
+            }
+            continue;
+        }
+        if kind == UIA_TextControlTypeId
             && el.CachedIsKeyboardFocusable().map_or(true, |v| v.as_bool())
         {
+            page.masks.push(r);
             masks_known = false;
             continue;
         }
@@ -653,7 +725,7 @@ unsafe fn read(ui: &IUIAutomation, handle: usize, f: &Frame, lang: usize) -> Opt
         if partial && r.3 <= 54 && r.1 < viewport.1 {
             continue;
         }
-        candidates.push((el, r, partial));
+        candidates.push((el, r, partial, false));
     }
     let Some(pattern) = pattern else {
         return Some(page);
@@ -677,7 +749,8 @@ unsafe fn read(ui: &IUIAutomation, handle: usize, f: &Frame, lang: usize) -> Opt
         .ok()?;
     let mut ranges = None;
     let mut rejected = 0;
-    for (el, r, partial) in candidates {
+    let images_only = candidates.iter().all(|c| c.3);
+    for (el, r, partial, image) in candidates {
         if start.elapsed() > Duration::from_millis(880) {
             return Some(page);
         }
@@ -685,6 +758,7 @@ unsafe fn read(ui: &IUIAutomation, handle: usize, f: &Frame, lang: usize) -> Opt
             continue;
         }
         let Ok(parent) = walker.GetParentElement(&el) else {
+            page.masks.push(r);
             masks_known = false;
             continue;
         };
@@ -694,7 +768,14 @@ unsafe fn read(ui: &IUIAutomation, handle: usize, f: &Frame, lang: usize) -> Opt
             {
                 page.masks.push(r)
             } else {
+                page.masks.push(r);
                 masks_known = false;
+            }
+            continue;
+        }
+        if image {
+            if !page.images.iter().any(|&old| overlaps(old, r)) {
+                page.images.push(r);
             }
             continue;
         }
@@ -856,9 +937,21 @@ unsafe fn read(ui: &IUIAutomation, handle: usize, f: &Frame, lang: usize) -> Opt
     page.lines
         .retain(|line| !page.masks.iter().any(|&mask| overlaps(mask, line.rect)));
     page.retry_ocr = masks_known && rejected == 0;
-    page.direct = page.lines.len() >= 3
-        && page.lines.len() > rejected * 2
-        && page.lines.iter().any(|l| l.text.len() >= 18);
+    if missing_field {
+        page.images.clear();
+        page.direct = true;
+        return Some(page);
+    }
+    page.images
+        .retain(|&r| !page.masks.iter().any(|&m| overlaps(m, r)));
+    page.images
+        .sort_by_key(|&(_, _, w, h)| std::cmp::Reverse(w * h));
+    page.images.truncate(16);
+    page.direct =
+        (!page.images.is_empty() && rejected == 0 && (images_only || !page.lines.is_empty()))
+            || page.lines.len() >= 3
+                && page.lines.len() > rejected * 2
+                && page.lines.iter().any(|l| l.text.len() >= 18);
     Some(page)
 }
 #[cfg(test)]
@@ -873,6 +966,56 @@ mod tests {
             height: 20,
             color: 0,
         }
+    }
+    #[test]
+    fn image_crops_respect_viewport_fields_offsets_and_direct_text() {
+        let f = Frame {
+            area: (-500, 50, 320, 200),
+            data: vec![0; 320 * 200 * 4],
+        };
+        let crop = intersection((0, 20, 150, 160), (10, 30, 300, 120)).unwrap();
+        assert_eq!(crop, (10, 30, 140, 120));
+        assert!(intersection((10, 30, 20, 20), (30, 30, 100, 100)).is_none());
+        let mut title = span(20, 50, "Page title");
+        title.rect.1 = 50;
+        let mut page = Page {
+            direct: true,
+            lines: vec![title.clone()],
+            images: vec![crop, (165, 40, 125, 80)],
+            masks: vec![(200, 50, 20, 15)],
+            ..Page::default()
+        };
+        let mut calls = 0;
+        page.read_images(&f, |part| {
+            calls += 1;
+            assert_eq!(part.area, (-490, 80, 140, 120));
+            assert_eq!(part.data.len(), 140 * 120 * 4);
+            Ok(vec![span(10, 55, "Duplicate"), span(80, 50, "Photo")])
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(page.lines.len(), 2);
+        assert_eq!(page.lines[0], title);
+        assert_eq!(page.lines[1].rect, (90, 50, 50, 20));
+        page.recheck(Page::default(), false);
+        assert!(!page.has_images());
+        page.read_images(&f, |_| panic!()).unwrap();
+    }
+    #[test]
+    fn failed_image_never_discards_a_usable_page() {
+        let f = Frame {
+            area: (0, 0, 100, 100),
+            data: vec![255; 40000],
+        };
+        let mut page = Page {
+            images: vec![f.area],
+            direct: true,
+            ..Page::default()
+        };
+        assert!(page.read_images(&f, |_| Err("OCR".into())).is_err());
+        page.lines.push(span(0, 40, "Home"));
+        page.read_images(&f, |_| Err("OCR".into())).unwrap();
+        assert_eq!(page.lines[0].text, "Home");
     }
     #[test]
     fn colored_ink_ignores_alpha_and_uniform_backgrounds() {
@@ -1025,6 +1168,7 @@ mod tests {
             retry_ocr: true,
             bounds: Some((10, 10, 200, 130)),
             lines: vec![span(15, 40, "Moved"), span(130, 60, "Visible")],
+            images: vec![],
             masks: vec![(x, 20, 40, 20)],
         };
         let mut stale = page(15);

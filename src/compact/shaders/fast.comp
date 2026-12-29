@@ -1,0 +1,71 @@
+#version 460
+#extension GL_GOOGLE_include_directive: require
+#include "common.glsl"
+
+// One 16x16 tile per workgroup. Each subgroup contributes disjoint
+// 256-column blocks. The register order is checked by mapper.comp
+// when the device opens. Scales apply to the full FP32 block sum.
+
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#define MAT(T,M,N,USE) coopmat<T,gl_ScopeSubgroup,M,N,gl_MatrixUse##USE>
+
+const uint pattern[32]=uint[32](0x7f7f7f00u,0x7f817f00u,0x817f7f00u,0x81817f00u,0x7f7f007fu,0x7f81007fu,0x817f007fu,0x8181007fu,0x7f007f7fu,0x7f00817fu,0x81007f7fu,0x8100817fu,0x007f7f7fu,0x007f817fu,0x00817f7fu,0x0081817fu,0x81818100u,0x817f8100u,0x7f818100u,0x7f7f8100u,0x81810081u,0x817f0081u,0x7f810081u,0x7f7f0081u,0x81008181u,0x81007f81u,0x7f008181u,0x7f007f81u,0x00818181u,0x00817f81u,0x007f8181u,0x007f7f81u);
+#extension GL_EXT_control_flow_attributes : require
+#ifndef NW
+#define NW 4
+#endif
+layout(local_size_x=32*NW) in;
+layout(set=0,binding=1,std430) buffer Pairs{uvec4 pairs[];};
+shared vec4 partial[NW*64];
+void main(){
+ uint lane=gl_SubgroupInvocationID,warp=gl_SubgroupID;
+ uint r=lane>>2u,c=lane&3u;
+ uint out_row=gl_WorkGroupID.x*16u,token=gl_WorkGroupID.y*16u;
+ vec4 item=unpackSnorm4x8(pattern[lane]);
+ uvec2 book=uvec2(packHalf2x16(item.xy),packHalf2x16(item.zw));
+ uint blocks=p[3]*8u;
+ vec4 z0=vec4(0);
+ vec4 z1=vec4(0);
+ for(uint k=warp;k<blocks;k+=NW){
+    uint tile=p[0]+(gl_WorkGroupID.x*blocks+k)*168u;
+    uint lo=weights[tile+lane],hi=weights[tile+32u+lane];
+    uint lo2=weights[tile+64u+lane],hi2=weights[tile+96u+lane];
+    uint sig=weights[tile+128u+lane];
+    vec2 scale=unpackHalf2x16(weights[tile+160u+r]);
+    uint src=64u*stride/4u+(gl_WorkGroupID.y*24u+k)*512u+lane;
+    MAT(float,16,16,Accumulator) acc=MAT(float,16,16,Accumulator)(0.);
+    [[unroll]] for(int j=0;j<16;j++){
+        uint q0=(((j<8?lo:hi)>>(4*(j&7)))&15u)|(((sig>>j)&1u)<<4u);
+        uint q1=(((j<8?lo2:hi2)>>(4*(j&7)))&15u)|(((sig>>(j+16))&1u)<<4u);
+        uvec2 f=subgroupShuffle(book,q0),l=subgroupShuffle(book,q1);
+        uvec4 z=pairs[src+uint(j)*32u];
+        MAT(float16_t,16,16,A) a;
+        MAT(float16_t,16,16,B) b;
+        f16vec2 v=unpackFloat2x16(f.x);a[0]=v.x;a[1]=v.y;
+        v=unpackFloat2x16(f.y);a[2]=v.x;a[3]=v.y;
+        v=unpackFloat2x16(l.x);a[4]=v.x;a[5]=v.y;
+        v=unpackFloat2x16(l.y);a[6]=v.x;a[7]=v.y;
+        v=unpackFloat2x16(z.x);b[0]=v.x;b[1]=v.y;
+        v=unpackFloat2x16(z.y);b[2]=v.x;b[3]=v.y;
+        v=unpackFloat2x16(z.z);b[4]=v.x;b[5]=v.y;
+        v=unpackFloat2x16(z.w);b[6]=v.x;b[7]=v.y;
+        acc=coopMatMulAdd(a,b,acc);
+    }
+    z0+=scale.x*vec4(acc[0],acc[1],acc[2],acc[3]);
+    z1+=scale.y*vec4(acc[4],acc[5],acc[6],acc[7]);
+ }
+ partial[warp*64u+lane]=z0;
+ partial[warp*64u+lane+32u]=z1;
+ barrier();
+ for(uint d=gl_LocalInvocationID.x;d<256;d+=NW*32){
+    uint row=d&15u,t=d>>4u;
+    uint v=(row&7u)*4u+((t&7u)>>1u)+(row>>3u)*32u;
+    uint u=(t&1u)+2u*(t>>3u);
+    float sum=0.;
+    for(int k=0;k<NW;k++)sum+=partial[k*64+v][u];
+    if(token+t<p[4])temp[(token+t)*stride+p[2]+out_row+row]=sum;
+ }
+}

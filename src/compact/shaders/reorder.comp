@@ -1,0 +1,34 @@
+#version 460
+#extension GL_GOOGLE_include_directive: require
+#include "common.glsl"
+
+// A 16x256 tile takes exactly 16*42 bytes before and after transposition.
+// Lay out four groups of 32 index words, 32 sign words and 8 scale pairs
+// for coalesced access. No expanded weight tensor is allocated.
+
+layout(local_size_x=128) in;
+layout(set=0,binding=0,std430) buffer Out{uint packedw[];};
+uint halfhost(uint i){return (host[i>>1]>>((i&1u)*16u))&65535u;}
+void main(){
+ uint lane=gl_SubgroupInvocationID;
+ uint tile=gl_WorkGroupID.x*4u+gl_SubgroupID;
+ if(tile>=p[2])return;
+ uint n=p[1];
+ uint block=((tile/n)*16u+(lane>>2u))*n+tile%n;
+ uint addr=block*21u;
+ uint dst=p[0]+tile*168u;
+ uint part=(lane&3u)*4u;
+ uint signmask=0u,sc=0u;
+ for(uint j=0;j<2;j++){
+    uint start=addr+j*8u*n*21u;
+    uint offset=start+part;
+    for(uint k=0;k<2;k++){
+        uint a=offset+2u*k;
+        packedw[dst+64u*j+32u*k+lane]=halfhost(a)|(halfhost(a+1u)<<16u);
+    }
+    signmask|=halfhost(start+16u+(lane&3u))<<(16u*j);
+    sc|=halfhost(start+20u)<<(16u*j);
+ }
+ packedw[dst+128u+lane]=signmask;
+ if((lane&3u)==0)packedw[dst+160u+(lane>>2u)]=sc;
+}

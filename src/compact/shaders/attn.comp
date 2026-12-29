@@ -1,0 +1,31 @@
+#version 460
+#extension GL_GOOGLE_include_directive: require
+#include "common.glsl"
+
+layout(local_size_x=32) in;
+void main(){
+ uint i=gl_LocalInvocationID.x,h=gl_WorkGroupID.x;
+ uint meta=gl_WorkGroupID.y*stride+16384u;
+ uint pos=floatBitsToUint(temp[meta])>>16u;
+ uint base=gl_WorkGroupID.y*stride+h*128u+i;
+ uint q=base+query;
+ vec4 v=vec4(temp[q],temp[q+64],temp[q+32],temp[q+96]);
+ vec4 sum=vec4(0);
+ float denom=0.,best=-1e30;
+ uint begin=p[0]*p[2]*512u+(h>>2u)*64u+i;
+ for(uint j=0;j<=pos;j++){
+    uint slot=(floatBitsToUint(temp[meta+1u+(j>>1u)])>>((j&1u)*16u))&65535u;
+    uint a=begin+slot*512u;
+    vec4 k=vec4(unpackHalf2x16(history[a]),unpackHalf2x16(history[a+32u]));
+    vec4 val=vec4(unpackHalf2x16(history[a+256u]),unpackHalf2x16(history[a+288u]));
+    float score=subgroupAdd(dot(k,v))*0.08838834764831845;
+    float peak=max(best,score);
+    float old=exp(best-peak),cur=exp(score-peak);
+    sum=old*sum+cur*val;
+    denom=old*denom+cur;
+    best=peak;
+ }
+ sum/=denom;
+ uint dst=base+context;
+ temp[dst]=sum.x;temp[dst+64u]=sum.y;temp[dst+32u]=sum.z;temp[dst+96u]=sum.w;
+}

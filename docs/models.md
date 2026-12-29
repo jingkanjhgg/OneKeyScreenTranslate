@@ -8,10 +8,17 @@
 
 | 模型 | 下载脚本 | 模型文件 | SHA-256 |
 | --- | --- | --- | --- |
+| 轻量 MT2（试用） | Download-Compact.cmd | [Hy-MT2-1.8B-1.25Bit.gguf](https://huggingface.co/tencent/Hy-MT2-1.8B-1.25Bit-GGUF/resolve/3f2fe202e781633b8c0210a88e6961719e76213e/Hy-MT2-1.8B-1.25Bit.gguf) | `cc497fe8f033b52b3b8b00a7669e9661435432f9d4cd43f7ed24400c01507a93` |
 | 默认 MT2 | Download-MT2.cmd | [Hy-MT2-1.8B-Q4_K_M.gguf](https://huggingface.co/tencent/Hy-MT2-1.8B-GGUF/resolve/a0c709d9fac510f2c807aa3af52872340dc37a4a/Hy-MT2-1.8B-Q4_K_M.gguf) | `dc5f44fcf1fa496ee7ad725982c0c8c553a4de00259b53af84c4b89fb0c06699` |
 | 备用 MT3 | Download-MT3.cmd | [Hy-MT3-1.8B-Q4_K_M.gguf](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF/resolve/02969629feae5b30a9c084179517a5de188f8862/Hy-MT3-1.8B-Q4_K_M.gguf) | `bae6e591103654ff43ef0de7d1492f6e6df1f955505f6bb2cc52e86fc399a942` |
 
 如果电脑不允许运行脚本，或无法访问下载站，按表中链接手动下载即可。不要降低电脑的安全设置。切换模型时，点“设置”，改选翻译方式并保存。下次翻译时只加载所选模型。
+
+## 轻量模式的使用条件
+
+腾讯的轻量量化模型为 461,860,800 字节。它与常规 MT2 分别下载，译文可能有差异。轻量模式使用内置的 Vulkan 推理程序，在本机子进程中处理翻译，通过匿名管道传递文字。仅安装轻量模型时，默认本机模式会使用它。两种 MT2 都已安装时，请在设置中手动选择“本机轻量”。
+
+目前在 RTX 4080 上验证。显卡需支持 Vulkan 1.3、32 线程子组、半精度协作矩阵和整数点积。程序启动推理时会检查实际设备支持情况。若不兼容，请安装常规 MT2 并切换翻译方式。轻量模式不会自动转到 CPU 或外部服务。显存占用会随驱动、输入长度和批量大小变化。译文涉及数字、专名和否定句时请对照原文。
 
 ## 我有自己的 GGUF 文件
 

@@ -183,6 +183,7 @@ impl Dup {
 }
 #[derive(Default)]
 pub struct Capture {
+    surface: crate::vision::Dib,
     dx: Option<Dup>,
     retry: Option<Instant>,
     pub shift: i32,
@@ -192,6 +193,21 @@ pub struct Capture {
     remote: Option<remote::Reader>,
 }
 impl Capture {
+    pub fn compact_frame(
+        &mut self,
+        area: Area,
+        previous: Option<&Arc<Frame>>,
+        bar: Area,
+    ) -> crate::Result<Arc<Frame>> {
+        // Avoid the two extra full-resolution GPU surfaces used by desktop
+        // duplication. A compact session never owns both capture paths.
+        self.dx = None;
+        self.remote = None;
+        self.shift = 0;
+        self.verified = false;
+        self.dirty.clear();
+        self.surface.frame(area, previous, bar)
+    }
     pub fn remote_frame(
         &mut self,
         area: Area,

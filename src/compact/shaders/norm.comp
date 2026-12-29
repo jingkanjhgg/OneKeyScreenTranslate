@@ -1,0 +1,31 @@
+#version 460
+#extension GL_GOOGLE_include_directive: require
+#include "common.glsl"
+
+layout(local_size_x=256) in;
+shared float sums[8];
+void main(){
+ uint j=gl_LocalInvocationID.x;
+ uint base=gl_WorkGroupID.x*stride;
+ float a[8],sum=0;
+ for(uint n=0;n<8;n++){
+    uint k=j+256*n;
+    float x=temp[base+k];
+    if(p[1]!=0u){
+        x+=temp[base+residual+k];
+        temp[base+k]=x;
+    }
+    a[n]=x;
+    sum+=x*x;
+ }
+ float v=subgroupAdd(sum);
+ if(gl_SubgroupInvocationID==0u)sums[gl_SubgroupID]=v;
+ barrier();
+ float v0=0;
+ for(uint k=0;k<8;k++)v0+=sums[k];
+ float mult=inversesqrt(v0/2048.+eps);
+ for(uint n=0;n<8;n++){
+    uint k=j+256*n;
+    temp[base+normed+k]=a[n]*mult*f32w(p[0]+k);
+ }
+}

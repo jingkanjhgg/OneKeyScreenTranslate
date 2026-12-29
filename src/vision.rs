@@ -1,14 +1,17 @@
 use crate::{translate, wide, Result};
 use std::{
     ffi::{c_void, CStr, CString},
-    mem::zeroed,
     path::Path,
     ptr::null_mut,
-    sync::Arc,
+    sync::{Arc, Mutex, OnceLock},
 };
-use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, System::LibraryLoader::*};
+use windows_sys::Win32::{Foundation::*, System::LibraryLoader::*};
 pub type Area = (i32, i32, i32, i32);
+mod bands;
 mod controls;
+mod dib;
+pub(crate) use dib::Dib;
+mod japanese;
 mod subtitles;
 mod time_rows;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,6 +213,11 @@ fn same_pixels(a: &[u8], b: &[u8]) -> bool {
                 .all(|(p, q)| p[..3] == q[..3]))
 }
 impl Frame {
+    pub fn solid(&self) -> bool {
+        // Include every pixel. A sampled signature can miss a tiny label.
+        let n = self.data.len();
+        n >= 4 && self.data[..n - 4] == self.data[4..]
+    }
     pub fn same_image(&self, b: &Frame) -> bool {
         self.area == b.area && same_pixels(&self.data, &b.data)
     }
@@ -225,39 +233,7 @@ impl Frame {
         })
     }
     pub fn grab(area: Area, previous: Option<&Arc<Self>>, bar: Area) -> Result<Arc<Self>> {
-        unsafe {
-            let (x, y, w, h) = area;
-            if w <= 0 || h <= 0 || w as i64 * h as i64 > 48_000_000 {
-                return Err("请框选较小的范围。".into());
-            }
-            let desktop = GetDC(null_mut());
-            if desktop.is_null() {
-                return Err("无法获取屏幕".into());
-            }
-            let dc = CreateCompatibleDC(desktop);
-            let mut bi: BITMAPINFO = zeroed();
-            bi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-            bi.bmiHeader.biWidth = w;
-            bi.bmiHeader.biHeight = -h;
-            bi.bmiHeader.biPlanes = 1;
-            bi.bmiHeader.biBitCount = 32;
-            let mut bytes = null_mut();
-            let bmp = CreateDIBSection(desktop, &bi, DIB_RGB_COLORS, &mut bytes, null_mut(), 0);
-            let prev = SelectObject(dc, bmp);
-            let good = !bytes.is_null() && BitBlt(dc, 0, 0, w, h, desktop, x, y, SRCCOPY) != 0;
-            GdiFlush();
-            let frame = good.then(|| {
-                let pixels =
-                    std::slice::from_raw_parts_mut(bytes.cast::<u8>(), (w * h * 4) as usize);
-                mask_controls(pixels, area, bar);
-                Self::from_dib(area, pixels, previous)
-            });
-            SelectObject(dc, prev);
-            DeleteObject(bmp);
-            DeleteDC(dc);
-            ReleaseDC(null_mut(), desktop);
-            frame.ok_or_else(|| "无法读取屏幕，请重新打开网页。".into())
-        }
+        Dib::default().frame(area, previous, bar)
     }
     pub fn png(path: &Path) -> Result<Self> {
         let mut decoder = png::Decoder::new(std::fs::File::open(path).map_err(|_| "没有测试样图")?);
@@ -545,18 +521,29 @@ impl Frame {
     // baseline height is a reason to read again, never to insert a period.
     fn period_candidate(&self, r: Area, text: &str) -> Option<Area> {
         let (x, y, w, h) = r;
-        if !(10..=24).contains(&h)
-            || w > 1200
+        if !(10..=64).contains(&h)
+            || w > 2400
             || !text.ends_with(|c: char| c.is_ascii_alphabetic())
             || text.split_whitespace().nth(3).is_none()
         {
             return None;
         }
         let extra = h / 3;
-        let (col, row, width, height) = self.ink_bounds((x + w, y, extra, h))?;
+        let mut mark = self.ink_bounds((x + w, y, extra, h))?;
+        if h > 24 && mark.0 == x + w {
+            // A downscaled box may clip the final letter. Look for a clear
+            // gap after that stroke before testing the small trailing mark.
+            let gap = (1..extra).find(|&d| self.ink_bounds((x + w + d, y, 1, h)).is_none())?;
+            mark = self.ink_bounds((x + w + gap, y, extra - gap, h))?;
+        }
+        let (col, row, width, height) = mark;
+        // Some glyph boxes stop exactly at the baseline. A comma may
+        // continue below it, so require two clear rows beneath the mark.
+        let clipped = row + height == y + h
+            && (y + h + 2 > self.area.3 || self.ink_bounds((col, y + h, width, 2)).is_some());
         if col <= x + w
             || row < y + h / 2
-            || row + height >= y + h
+            || clipped
             || width > (h / 5).max(2)
             || height > (h / 5).max(2)
             || width * height < 2
@@ -699,10 +686,22 @@ fn mixed_words(words: Vec<(String, Area)>, mut add: impl FnMut(String, Area)) {
         run.push_str(&token);
     }
 }
+// The secondary ONNX recognizer is only needed on low-confidence Latin
+// labels. Its session is independent of Tesseract, but needs exclusive
+// access for inference. Share one per screen reader across all its strips.
+type Secondary = Arc<OnceLock<Option<Mutex<crate::paddle::Paddle>>>>;
+fn secondary<'a>(session: &'a Secondary, root: &Path) -> Option<&'a Mutex<crate::paddle::Paddle>> {
+    session
+        .get_or_init(|| crate::paddle::Paddle::open(&root.join("paddle")).map(Mutex::new))
+        .as_ref()
+}
 pub struct Reader {
-    last_logs: Vec<Line>,
-    backup: Option<crate::paddle::Paddle>,
-    backup_path: Option<std::path::PathBuf>,
+    helpers: Vec<bands::Helper>,
+    single_reader: bool,
+    directory: std::path::PathBuf,
+    last_result: Vec<Line>,
+    pictures: std::collections::VecDeque<(Arc<Frame>, Vec<Line>)>,
+    backup: Secondary,
     lib: Native,
     api: Ptr,
     lang: usize,
@@ -718,7 +717,13 @@ fn scroll_offset(frame: &Frame, old: &Frame) -> i32 {
     let (_, _, w, _) = frame.area;
     let stride = w as usize * 4;
     // Scrollbars and fixed sidebars can change independently of the article.
-    let inset = if w >= 800 { stride / 5 / 4 * 4 } else { 0 };
+    let inset = if w >= 800 {
+        stride / 5 / 4 * 4
+    } else if w >= 320 {
+        16 * 4
+    } else {
+        0
+    };
     let rows = |f: &Frame| {
         f.data
             .chunks_exact(stride)
@@ -814,19 +819,174 @@ fn restore_stable(old: &Frame, frame: &Frame, previous: &[Line], fresh: &mut Vec
         }
     }
 }
-fn carry(frame: &Frame, old: &Frame, lines: &[Line]) -> Option<(Vec<Line>, Vec<(i32, i32)>)> {
+fn changed_bands(frame: &Frame, same: &[bool]) -> Vec<(i32, i32)> {
+    let (_, _, w, h) = frame.area;
+    let stride = w as usize * 4;
+    // Keep the wide margin on panels and photos. A full-width blank gutter
+    // lets us stop short of the neighbouring log entry or line of text.
+    let blank = |y: i32| {
+        if y < 0 || y + 6 > h {
+            return false;
+        }
+        let start = y as usize * stride;
+        let end = start + 6 * stride;
+        frame.data[start..end - 4] == frame.data[start + 4..end]
+    };
+    let mut bands: Vec<(i32, i32)> = vec![];
+    let mut y = 0;
+    while y < h {
+        if same[y as usize] {
+            y += 1;
+            continue;
+        }
+        let a = (y - if blank(y - 10) { 10 } else { 32 }).max(0);
+        while y < h && !same[y as usize] {
+            y += 1;
+        }
+        let b = (y + if blank(y + 4) { 10 } else { 32 }).min(h);
+        if let Some(last) = bands.last_mut().filter(|p| p.1 >= a) {
+            last.0 = last.0.min(a);
+            last.1 = last.1.max(b);
+        } else {
+            bands.push((a, b));
+        }
+    }
+    bands
+}
+// A scroll thumb moves in the opposite direction to the text. Recognize
+// only one unbroken, constant-color strip with blank margins on both sides.
+// Its width, height, horizontal location and color must match on both frames.
+fn scroll_thumb(f: &Frame) -> Option<(usize, usize, usize, [u8; 3])> {
+    let stride = f.area.2 as usize * 4;
+    if stride < 320 * 4 {
+        return None;
+    }
+    let (mut left, mut right, mut height) = (16, 0, 0);
+    let mut fill = None;
+    let mut ended = false;
+    for row in f.data.chunks_exact(stride) {
+        let edge = &row[stride - 64..];
+        if edge[..12] != edge[4..16] || edge[..3] != edge[60..63] {
+            return None;
+        }
+        let mut ink = false;
+        let mut gap = false;
+        for (x, p) in edge.chunks_exact(4).enumerate().skip(4) {
+            if p[..3] == edge[..3] {
+                gap |= ink;
+            } else {
+                if gap || ended || fill.is_some_and(|c: [u8; 3]| p[..3] != c) {
+                    return None;
+                }
+                fill = Some([p[0], p[1], p[2]]);
+                ink = true;
+                left = left.min(x);
+                right = right.max(x);
+            }
+        }
+        if ink {
+            height += 1;
+        } else if height > 0 {
+            ended = true;
+        }
+    }
+    if height < 24 || right <= left || right - left > 10 {
+        return None;
+    }
+    Some((left, right, height, fill?))
+}
+
+// A panel appearing beside an existing control can invalidate the entire
+// horizontal strip. Split only across an unbroken gutter on both frames,
+// with an exact pixel comparison of the half we intend to keep.
+fn changed_area(frame: &Frame, old: &Frame, lines: &[Line], a: i32, b: i32, offset: i32) -> Area {
+    let width = frame.area.2;
+    let full = (0, a, width, b - a);
+    if offset != 0 || width < 560 || b - a < 40 {
+        return full;
+    }
+    let stride = (width * 4) as usize;
+    for fraction in [2, 1, 3] {
+        let cut = ((width * fraction / 4 + 16) / 32) * 32;
+        if lines.iter().any(|line| {
+            let (x, y, w, h) = line.rect;
+            y < b && y + h > a && x < cut && x + w > cut
+        }) {
+            continue;
+        }
+        let gutter = |f: &Frame| {
+            let start = (cut - 20) as usize * 4;
+            let fill = &f.data[a as usize * stride + start..][..4];
+            f.data[a as usize * stride..b as usize * stride]
+                .chunks_exact(stride)
+                .all(|row| {
+                    let gap = &row[start..start + 40 * 4];
+                    &gap[..4] == fill && gap[..gap.len() - 4] == gap[4..]
+                })
+        };
+        if !gutter(frame) || !gutter(old) {
+            continue;
+        }
+        let left = (0, a, cut, b - a);
+        let right = (cut, a, width - cut, b - a);
+        if old.same_at(frame, left, 0) {
+            return right;
+        }
+        if old.same_at(frame, right, 0) {
+            return left;
+        }
+    }
+    full
+}
+
+fn carry(frame: &Frame, old: &Frame, lines: &[Line]) -> Option<(Vec<Line>, Vec<Area>)> {
     if frame.area != old.area {
         return None;
     }
     let (_, _, w, h) = frame.area;
     let stride = w as usize * 4;
     let offset = scroll_offset(frame, old);
-    let exclude = if w >= 800 && offset != 0 { 32 * 4 } else { 0 };
+    let rail = offset != 0 && scroll_thumb(frame).is_some_and(|c| scroll_thumb(old) == Some(c));
+    let exclude = if rail {
+        12 * 4
+    } else if w >= 800 && offset != 0 {
+        32 * 4
+    } else {
+        0
+    };
+    // Keep a sticky header only through the last proven full-width blank
+    // row of the unchanged prefix. Never cut through a previous glyph.
+    let mut header = 0;
+    if offset != 0 {
+        for (i, (cur, prev)) in frame
+            .data
+            .chunks_exact(stride)
+            .zip(old.data.chunks_exact(stride))
+            .take(h as usize / 3)
+            .enumerate()
+        {
+            if cur != prev {
+                break;
+            }
+            if cur[..stride - 4] == cur[4..] {
+                header = i as i32 + 1;
+            }
+        }
+        if !lines.iter().any(|l| l.rect.1 + l.rect.3 <= header)
+            || lines
+                .iter()
+                .any(|l| l.rect.1 < header && l.rect.1 + l.rect.3 > header)
+        {
+            header = 0;
+        }
+    }
+    let displacement = |l: &Line| if l.rect.1 < header { 0 } else { offset };
     let mut same = vec![false; h as usize];
     let mut keep = Vec::new();
-    for y in 0..h {
+    same[..header as usize].fill(true);
+    for y in header..h {
         let from = y - offset;
-        if from < 0 || from >= h {
+        if from < header || from >= h {
             continue;
         }
         let a = y as usize * stride;
@@ -834,6 +994,7 @@ fn carry(frame: &Frame, old: &Frame, lines: &[Line]) -> Option<(Vec<Line>, Vec<(
         let body = stride - exclude;
         same[y as usize] = same_pixels(&frame.data[a..a + body], &old.data[b..b + body])
             && (exclude == 0
+                || rail
                 || same_pixels(
                     &frame.data[a + body..a + stride],
                     &old.data[b + body..b + stride],
@@ -846,22 +1007,12 @@ fn carry(frame: &Frame, old: &Frame, lines: &[Line]) -> Option<(Vec<Line>, Vec<(
     if offset == 0 && same.iter().all(|x| *x) {
         return Some((lines.to_vec(), vec![]));
     }
-    let mut bands: Vec<(i32, i32)> = vec![];
-    for (y, ok) in same.into_iter().enumerate() {
-        if !ok {
-            let a = (y as i32 - 32).max(0);
-            let b = (y as i32 + 33).min(h);
-            if let Some(last) = bands.last_mut().filter(|p| p.1 >= a) {
-                last.1 = b
-            } else {
-                bands.push((a, b))
-            }
-        }
-    }
+    let mut bands = changed_bands(frame, &same);
     for (start, end) in &mut bands {
         loop {
             let initial = (*start, *end);
             for l in lines {
+                let offset = displacement(l);
                 let top = l.rect.1 + offset - 5;
                 let bottom = l.rect.1 + offset + l.rect.3 + 5;
                 if top < *end && bottom > *start {
@@ -885,13 +1036,28 @@ fn carry(frame: &Frame, old: &Frame, lines: &[Line]) -> Option<(Vec<Line>, Vec<(
         }
     }
     let bands = merged;
-    if bands.len() > 3 || bands.iter().map(|(a, b)| b - a).sum::<i32>() * 2 >= h {
+    // A scroll and an edit can expose two margins, a new row and a
+    // changed line at once. Keep the extra passes only for small strips.
+    let changed = bands.iter().map(|(a, b)| b - a).sum::<i32>();
+    if bands.len() > 6 || changed * 2 >= h || (bands.len() > 3 && changed * 4 > h) {
         return None;
     }
+    let areas: Vec<_> = bands
+        .into_iter()
+        .map(|(a, b)| changed_area(frame, old, lines, a, b, offset))
+        .collect();
     for l in lines {
+        let offset = displacement(l);
         let top = l.rect.1 + offset;
         let bottom = top + l.rect.3;
-        if top >= 0 && bottom <= h && !bands.iter().any(|(a, b)| top < *b && bottom > *a) {
+        if offset != 0 && top < header {
+            if bottom > header && header > 0 {
+                return None;
+            }
+            continue;
+        }
+        let dest = (l.rect.0, top, l.rect.2, l.rect.3);
+        if top >= 0 && bottom <= h && !areas.iter().any(|&area| overlap(area, dest) > 0) {
             let mut m = l.clone();
             if !old.same_at(frame, l.rect, offset) {
                 return None;
@@ -900,10 +1066,57 @@ fn carry(frame: &Frame, old: &Frame, lines: &[Line]) -> Option<(Vec<Line>, Vec<(
             keep.push(m);
         }
     }
-    Some((keep, bands))
+    Some((keep, areas))
 }
 // A narrow selection or a changed strip can span an entire 4K display.
 // Keep its small glyphs even when the display as a whole needs downsampling.
+// Split tall documents only through a full-width gutter. Each piece must
+// keep the same OCR scale as the complete document.
+fn picture_bands(f: &Frame) -> Vec<(i32, i32)> {
+    let (_, _, w, h) = f.area;
+    if w < 96
+        || h < 980
+        || w * h < 950_000
+        || ocr_scale(w, h) != (3, 2)
+        || std::thread::available_parallelism().map_or(true, |n| n.get() < 8)
+    {
+        return vec![];
+    }
+    let mut bands = vec![];
+    let mut start = 0;
+    let count = (h / 400).clamp(2, 4);
+    for i in 1..count {
+        let mid = h * i / count;
+        let radius = h / (count * 3);
+        let mut run = 0;
+        let mut best = None;
+        for y in mid - radius..mid + radius {
+            let p = (y * w * 4) as usize;
+            let row = &f.data[p..p + (4 * w) as usize];
+            // Ignore a narrow frame and JPEG quantization on flat paper.
+            let bg = &row[32..35];
+            if row[32..row.len() - 32].chunks_exact(4).all(|v| {
+                v[0].abs_diff(bg[0])
+                    .max(v[1].abs_diff(bg[1]))
+                    .max(v[2].abs_diff(bg[2]))
+                    <= 16
+            }) {
+                run += 1;
+                if run >= 16 && best.is_none_or(|b: i32| (y - 8 - mid).abs() < (b - mid).abs()) {
+                    best = Some(y - 8);
+                }
+            } else {
+                run = 0;
+            }
+        }
+        if let Some(end) = best {
+            bands.push((start, end));
+            start = end;
+        }
+    }
+    bands.push((start, h));
+    bands
+}
 fn ocr_scale(w: i32, h: i32) -> (i32, i32) {
     let pixels = i64::from(w) * i64::from(h);
     if pixels <= 1_000_000 || (w.max(h) <= 2560 && pixels <= 4_400_000) {
@@ -1000,6 +1213,17 @@ fn recognition_model(lang: usize, available: impl Fn(&str) -> bool) -> &'static 
 }
 impl Reader {
     pub fn new(root: &Path, lang: usize) -> Result<Self> {
+        // Keep the secondary recognizer cold until a low-confidence row
+        // actually needs a second opinion.
+        Self::with_backup(root, lang, Secondary::default())
+    }
+    pub fn set_single_reader(&mut self, enabled: bool) {
+        if enabled {
+            self.helpers.clear();
+        }
+        self.single_reader = enabled;
+    }
+    fn with_backup(root: &Path, lang: usize, backup: Secondary) -> Result<Self> {
         unsafe {
             let lib = Native::load(root)?;
             let api = (lib.TessBaseAPICreate)();
@@ -1007,9 +1231,12 @@ impl Reader {
                 return Err("无法创建识字服务。".into());
             }
             let reader = Self {
-                last_logs: vec![],
-                backup: None,
-                backup_path: Some(root.join("paddle")),
+                helpers: vec![],
+                single_reader: false,
+                directory: root.to_owned(),
+                last_result: vec![],
+                pictures: Default::default(),
+                backup,
                 lib,
                 api,
                 lang,
@@ -1034,6 +1261,15 @@ impl Reader {
         self.lang
     }
     pub fn read_screen(&mut self, f: std::sync::Arc<Frame>) -> Result<Vec<Line>> {
+        self.pictures.clear();
+        // Keep only the finished OCR output. Translation, user terms and
+        // context are still applied for the current request in the pipeline.
+        if let Some((old, _)) = &mut self.previous {
+            if Arc::ptr_eq(old, &f) || old.same_image(&f) {
+                *old = f;
+                return Ok(self.last_result.clone());
+            }
+        }
         let (x, y, w, h) = f.area;
         let reuse = self
             .previous
@@ -1041,20 +1277,39 @@ impl Reader {
             .and_then(|(old, lines)| carry(&f, old, lines));
         let mut lines = if let Some((mut kept, bands)) = reuse {
             let mut complete = true;
-            for (start, end) in bands {
-                let crop = Frame {
-                    area: (x, y + start, w, end - start),
-                    data: f.data[(w * 4 * start) as usize..(w * 4 * end) as usize].to_vec(),
+            for (left, start, width, height) in bands {
+                let end = start + height;
+                let raw = &f.data[(w * 4 * start) as usize..(w * 4 * end) as usize];
+                let data = if w == width {
+                    raw.to_vec()
+                } else {
+                    let mut data = Vec::with_capacity((width * height * 4) as usize);
+                    for row in raw.chunks_exact((w * 4) as usize) {
+                        data.extend_from_slice(
+                            &row[(left * 4) as usize..((left + width) * 4) as usize],
+                        );
+                    }
+                    data
                 };
+                let crop = Frame {
+                    area: (x + left, y + start, width, height),
+                    data,
+                };
+                if crop.solid() {
+                    continue;
+                }
                 let mut added = self.read_raw(&crop)?;
                 if added.iter().any(|l| {
                     (start > 0 && l.rect.1 <= 2)
                         || (end < h && l.rect.1 + l.rect.3 >= end - start - 2)
+                        || (left > 0 && l.rect.0 <= 2)
+                        || (left + width < w && l.rect.0 + l.rect.2 >= width - 2)
                 }) {
                     complete = false;
                     break;
                 }
                 for l in &mut added {
+                    l.rect.0 += left;
                     l.rect.1 += start;
                 }
                 kept.extend(added);
@@ -1062,10 +1317,10 @@ impl Reader {
             if complete {
                 kept
             } else {
-                self.read_raw(&f)?
+                self.read_complete(&f)?
             }
         } else {
-            self.read_raw(&f)?
+            self.read_complete(&f)?
         };
         if let Some((old, prior)) = &self.previous {
             if old.area == f.area {
@@ -1075,7 +1330,7 @@ impl Reader {
         let mut result = self.finish(&f, lines.clone());
         if let Some((old, _)) = &self.previous {
             let mut verified = vec![];
-            old.project_logs(&f, &self.last_logs, &mut verified);
+            old.project_logs(&f, &self.last_result, &mut verified);
             for line in &mut result {
                 let Some(b) = line.cell.and_then(|c| c.log) else {
                     continue;
@@ -1097,17 +1352,80 @@ impl Reader {
                 }
             }
         }
-        self.last_logs = result
-            .iter()
-            .filter(|l| l.cell.is_some_and(|c| c.log.is_some()))
-            .cloned()
-            .collect();
+        self.last_result = result.clone();
         self.previous = Some((f, lines));
         Ok(result)
     }
     pub fn forget_frame(&mut self) {
-        self.last_logs.clear();
+        self.last_result.clear();
+        self.pictures.clear();
         self.previous = None;
+    }
+    // A page can alternate between a large poster and several thumbnails.
+    // Reuse only pixel-identical crops. Locations are applied by the caller.
+    pub fn read_picture(&mut self, root: &Path, f: Arc<Frame>) -> Result<Vec<Line>> {
+        self.last_result.clear();
+        self.previous = None;
+        if let Some(i) = self.pictures.iter().position(|(old, _)| {
+            old.area.2 == f.area.2 && old.area.3 == f.area.3 && same_pixels(&old.data, &f.data)
+        }) {
+            let item = self.pictures.remove(i).unwrap();
+            let rows = item.1.clone();
+            self.pictures.push_back(item);
+            return Ok(rows);
+        }
+        let rows = self.picture_lines(root, &f)?;
+        const LIMIT: usize = 40 * 1024 * 1024;
+        if f.data.len() <= LIMIT {
+            let mut bytes = f.data.len()
+                + self
+                    .pictures
+                    .iter()
+                    .map(|(p, _)| p.data.len())
+                    .sum::<usize>();
+            while bytes > LIMIT || self.pictures.len() >= 16 {
+                bytes -= self.pictures.pop_front().unwrap().0.data.len();
+            }
+            self.pictures.push_back((f, rows.clone()));
+        }
+        Ok(rows)
+    }
+    fn picture_lines(&mut self, root: &Path, f: &Frame) -> Result<Vec<Line>> {
+        let h = f.area.3;
+        // On a textured photograph, local color normalization amplifies
+        // background grain. Keep the native luminance and resolution.
+        let mut colors = [0u32; 4096];
+        for p in f.data.chunks_exact(4).step_by(53) {
+            let [b, g, r] = [p[0], p[1], p[2]].map(|v| usize::from(v >> 4));
+            colors[b * 256 + g * 16 + r] += 1;
+        }
+        let (common, _, _) = colors.select_nth_unstable_by(4, |a, b| b.cmp(a));
+        let samples = f.data.len().div_ceil(4 * 53);
+        if (common.iter().sum::<u32>() as usize) * 5 < samples * 3 {
+            return Ok(paragraphs(self.read_bitmap(f, true)?));
+        }
+        let mut bands = picture_bands(f);
+        if bands.len() < 2 {
+            return Ok(paragraphs(self.read_raw(f)?));
+        }
+        let limit = self.available_readers();
+        if limit == 1 {
+            return Ok(paragraphs(self.read_raw(f)?));
+        }
+        // Merge adjacent pieces when there is no room for all readers.
+        // The resulting cuts are still at verified full-width gutters.
+        while bands.len() > limit {
+            let i = (0..bands.len() - 1)
+                .min_by_key(|&i| bands[i + 1].1 - bands[i].0)
+                .unwrap();
+            let bottom = bands.remove(i + 1).1;
+            bands[i].1 = bottom;
+        }
+        let Some(mut lines) = self.read_bands(root, f, &bands) else {
+            return Ok(paragraphs(self.read_raw(f)?));
+        };
+        lines.retain(|l| l.rect.1 >= 0 && l.rect.1 + l.rect.3 <= h);
+        Ok(paragraphs(lines))
     }
     pub fn read(&mut self, frame: &Frame) -> Result<Vec<Line>> {
         let lines = self.read_raw(frame)?;
@@ -1127,8 +1445,16 @@ impl Reader {
         result
     }
     pub fn read_raw(&mut self, frame: &Frame) -> Result<Vec<Line>> {
+        self.read_bitmap(frame, false)
+    }
+    fn read_bitmap(&mut self, frame: &Frame, photo: bool) -> Result<Vec<Line>> {
         let (_, _, w, h) = frame.area;
-        let (num, den) = ocr_scale(w, h);
+        let native =
+            photo || self.lang == 2 && plain_column(frame, true).is_some_and(|height| height >= 20);
+        self.raster(frame, photo, if native { (1, 1) } else { ocr_scale(w, h) })
+    }
+    fn raster(&mut self, frame: &Frame, photo: bool, (num, den): (i32, i32)) -> Result<Vec<Line>> {
+        let (_, _, w, h) = frame.area;
         let sw = w * num / den;
         let sh = h * num / den;
         let avg: usize = frame
@@ -1190,8 +1516,11 @@ impl Reader {
             }
         } else {
             // Normalize the local background before binarizing mixed dark/light or colored panels.
-            if color_detail || has_mixed_polarity(&gray, w as usize, h as usize) {
+            if !photo && (color_detail || has_mixed_polarity(&gray, w as usize, h as usize)) {
                 normalize_local_blocks(&mut gray, w as usize, h as usize, Some(&frame.data));
+            }
+            if !photo && self.lang <= 1 {
+                controls::hide_graphics(frame, &mut gray);
             }
             if num > den {
                 gray = enlarge(&gray, w as usize, h as usize, false)
@@ -1199,10 +1528,21 @@ impl Reader {
         }
         let mut out = vec![];
         let mut weak = Vec::new();
+        let mut small_japanese = Vec::new();
         let mut short_words = Vec::new();
         let mut lone_conf = 100.;
+        // Sparse mode can split continuous Japanese sentences and isolated
+        // syllables into disconnected fragments. Use block mode only after
+        // checking gutters, alignment and uniform line height.
+        let column = if !photo && matches!(self.lang, 0 | 2 | 3) {
+            column_rows(frame, self.lang != 0)
+        } else {
+            None
+        };
+        let block = column.is_some();
         unsafe {
             let l = &self.lib;
+            (l.TessBaseAPISetPageSegMode)(self.api, if block { 6 } else { 11 });
             (l.TessBaseAPISetImage)(self.api, gray.as_ptr(), sw, sh, 1, sw);
             (l.TessBaseAPISetSourceResolution)(self.api, if num > den { 144 } else { 96 });
             if (l.TessBaseAPIRecognize)(self.api, null_mut()) != 0 {
@@ -1277,11 +1617,23 @@ impl Reader {
                                     add(&mut out, text, (a, b, c, d));
                                     if let Some(line) = out.get(k) {
                                         let conf = lone_conf;
+                                        if matches!(self.lang, 0 | 2)
+                                            && conf < 88.
+                                            && line.height <= 20
+                                            && line.text.chars().any(|c| matches!(c, 'ぁ'..='ヺ'))
+                                            && line.text.chars().count() >= 8
+                                            && !line.text.bytes().any(|c| c.is_ascii_alphabetic())
+                                        {
+                                            small_japanese.push((line.rect, conf));
+                                        }
                                         if self.lang <= 1
                                             && (conf < 74.
                                                 || (line.height <= 17 || colorful) && conf < 85.)
                                             && crate::paddle::eligible(frame, line.rect)
                                             && crate::paddle::candidate(&line.text)
+                                            // These shapes get a separate native-size
+                                            // text check in filter_icons below.
+                                            && !controls::graphic(frame, line)
                                         {
                                             weak.push((k, conf));
                                         }
@@ -1322,10 +1674,9 @@ impl Reader {
             (l.TessBaseAPIClear)(self.api);
         }
         if !weak.is_empty() {
-            if let Some(path) = self.backup_path.take() {
-                self.backup = crate::paddle::Paddle::open(&path)
-            }
-            if let Some(backup) = &mut self.backup {
+            if let Some(mut backup) =
+                secondary(&self.backup, &self.directory).and_then(|net| net.lock().ok())
+            {
                 weak.sort_by(|a, b| a.1.total_cmp(&b.1));
                 for (index, confidence) in weak.into_iter().take(6) {
                     let item = &mut out[index];
@@ -1372,8 +1723,33 @@ impl Reader {
                 self.repair_hangul(frame, &mut out);
             }
             if self.lang != 3 {
+                if let Some(rects) = column.as_deref() {
+                    japanese::recover_controls(self, frame, rects, &mut out);
+                }
+                let mut punctuation_checks = 3;
+                small_japanese.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+                let mut verification_budget = 4;
                 for line in &mut out {
                     join_japanese(&mut line.text);
+                    let weak = small_japanese
+                        .iter()
+                        .take(2)
+                        .any(|&(rect, _)| rect == line.rect);
+                    japanese::verify(self, frame, line, &mut verification_budget, weak);
+                    if punctuation_checks > 0
+                        && line.text.ends_with(|c: char| matches!(c, 'ぁ'..='ヺ'))
+                    {
+                        if let Some(crop) = japanese_stop(frame, line) {
+                            punctuation_checks -= 1;
+                            if let Some(mut check) = self.focus_text(frame, crop, Focus::Native) {
+                                join_japanese(&mut check);
+                                if check.strip_suffix('。') == Some(&line.text) {
+                                    line.text = check;
+                                    line.rect = crop;
+                                }
+                            }
+                        }
+                    }
                     if self.lang == 0 && line.text.starts_with(|c: char| matches!(c, '가'..='힣'))
                     {
                         frame.hangul_spacing(line);
@@ -1411,11 +1787,18 @@ impl Reader {
     // file name. Require a second reading, agreeing on all remaining text.
     fn check_small_details(&mut self, f: &Frame, lines: &mut [Line]) {
         let mut budget = 5;
+        let mut large_budget = lines.len().clamp(2, 10);
         for l in lines {
-            if budget == 0 {
+            if budget == 0 && large_budget == 0 {
                 break;
             }
-            if l.height > 24 || l.rect.2 > 1200 {
+            let small = l.height <= 24 && l.rect.2 <= 1200;
+            let remaining = if small {
+                &mut budget
+            } else {
+                &mut large_budget
+            };
+            if *remaining == 0 {
                 continue;
             }
             let s = &l.text;
@@ -1426,9 +1809,9 @@ impl Reader {
             let path = s.starts_with("export ")
                 && s.rsplit_once('.')
                     .is_some_and(|(_, ext)| ext.len() <= 6 && ext.contains(['|', '[', ']']));
-            if !tag && !path {
+            if !small || (!tag && !path) {
                 if let Some(crop) = f.period_candidate(l.rect, s) {
-                    budget -= 1;
+                    *remaining -= 1;
                     if self
                         .focus_text(f, crop, Focus::Native)
                         .as_deref()
@@ -1817,6 +2200,84 @@ fn tighten_gaps(buf: &mut Vec<u8>, stride: usize, h: usize) -> usize {
     });
     keep.into_iter().filter(|v| *v).count()
 }
+// Use block segmentation only for compact labels on a uniform background.
+// Keep the sparse layout path for cards, icons, columns and mixed panels.
+fn plain_column(f: &Frame, single: bool) -> Option<i32> {
+    column_rows(f, single)?.into_iter().map(|r| r.3).min()
+}
+fn column_rows(f: &Frame, single: bool) -> Option<Vec<Area>> {
+    let (_, _, w, h) = f.area;
+    if !(32..=1450).contains(&w) || !(18..=380).contains(&h) {
+        return None;
+    }
+    let stride = 4 * w as usize;
+    let background = &f.data[..3];
+    let mut rows: Vec<Area> = vec![];
+    for (y, row) in f.data.chunks_exact(stride).enumerate() {
+        if &row[..3] != background || &row[stride - 4..stride - 1] != background {
+            return None;
+        }
+        let foreground = |p: &[u8]| (0..3).any(|c| p[c].abs_diff(background[c]) > 38);
+        let Some(left) = row.chunks_exact(4).position(foreground) else {
+            continue;
+        };
+        let right = w - row.chunks_exact(4).rev().position(foreground).unwrap() as i32;
+        let (x, y) = (left as i32, y as i32);
+        if x < 2 || right > w - 2 {
+            return None;
+        }
+        if let Some(r) = rows.last_mut().filter(|r| y - r.1 - r.3 <= 3) {
+            let end = (r.0 + r.2).max(right);
+            r.0 = r.0.min(x);
+            r.2 = end - r.0;
+            r.3 = y + 1 - r.1;
+        } else {
+            rows.push((x, y, right - x, 1));
+            if rows.len() > 7 {
+                return None;
+            }
+        }
+    }
+    // Rows of full-width glyphs have similar ink heights. Preserve the
+    // sparse pass for uneven Latin ascenders, accents and descenders.
+    let shortest = rows.iter().map(|r| r.3).min().unwrap_or(0);
+    (rows.len() >= if single { 1 } else { 2 }
+        && rows.iter().all(|&r| {
+            (10..=52).contains(&r.3)
+                && r.2 >= r.3
+                && (r.0 - rows[0].0).abs() <= r.3 / 2
+                && r.3 - shortest <= shortest / 4
+                && single_label(f, r)
+        }))
+    .then_some(rows)
+}
+// A gap as wide as a full glyph can separate controls on a common baseline.
+fn single_label(f: &Frame, (x, y, w, h): Area) -> bool {
+    let mut gap = 0;
+    for col in x..x + w {
+        if (y..y + h).any(|v| {
+            let i = ((v * f.area.2 + col) * 4) as usize;
+            (0..3).any(|c| f.data[i + c].abs_diff(f.data[c]) > 38)
+        }) {
+            gap = 0;
+        } else {
+            gap += 1;
+            if gap >= h {
+                return false;
+            }
+        }
+    }
+    true
+}
+fn japanese_stop(f: &Frame, line: &Line) -> Option<Area> {
+    let (x, y, w, h) = line.rect;
+    if !(12..=48).contains(&h) || w < 4 * h || w > 1200 {
+        return None;
+    }
+    let extra = h / 2;
+    let (_, top, width, height) = f.ink_bounds((x + w, y, extra, h))?;
+    (top >= y + h / 2 && width <= h / 3 && height <= h / 3).then_some((x, y, w + extra, h))
+}
 // Tesseract's multilingual mode inserts spaces between Japanese tokens.
 // Keep Latin words, quantities and Korean spacing intact.
 fn join_japanese(s: &mut String) {
@@ -1824,10 +2285,18 @@ fn join_japanese(s: &mut String) {
         return;
     }
     let jp = |c: char| matches!(c, 'ぁ'..='ヿ'|'ｦ'..='ﾟ'|'\u{3400}'..='\u{9fff}'|'。'|'、'|'！'|'？'|'「'|'」');
+    let digit = |c: char| c.is_ascii_digit();
+    // Preserve the gap between a single kana and a digit. The icon
+    // detector uses this boundary to verify compact solid shapes.
+    let japanese_only = !s.chars().any(|c| c.is_ascii_alphabetic())
+        && s.chars().filter(|&c| jp(c)).nth(1).is_some();
     let mut result = String::with_capacity(s.len());
     for part in s.split_whitespace() {
         if !result.is_empty()
             && !(result.ends_with(jp) && (part.starts_with(jp) || part.starts_with(['?', '!'])))
+            && !(japanese_only
+                && (result.ends_with(jp) && part.starts_with(digit)
+                    || result.ends_with(digit) && part.starts_with(jp)))
         {
             result.push(' ');
         }
@@ -2421,6 +2890,54 @@ mod tests {
         assert_eq!(read, vec![("Go".into(), (40, 3, 68, 21))]);
     }
     #[test]
+    fn uniform_frame_checks_every_channel_of_every_pixel() {
+        let mut f = Frame {
+            area: (0, 0, 81, 19),
+            data: [3, 4, 7, 255].repeat(81 * 19),
+        };
+        assert!(f.solid());
+        for i in [0, 377, f.data.len() - 2] {
+            f.data[i] ^= 1;
+            assert!(!f.solid());
+            f.data[i] ^= 1;
+        }
+    }
+    #[test]
+    fn mark_on_the_baseline_needs_two_more_clear_rows() {
+        let mut f = Frame {
+            area: (0, 0, 180, 40),
+            data: vec![255; 180 * 40 * 4],
+        };
+        let r = (5, 5, 145, 20);
+        let s = "Visit the city library";
+        for y in 22..25 {
+            for x in 152..155 {
+                f.data[(y * 180 + x) * 4] = 0;
+            }
+        }
+        assert!(f.period_candidate(r, s).is_some());
+        f.data[(25 * 180 + 153) * 4] = 0;
+        assert!(f.period_candidate(r, s).is_none());
+    }
+    #[test]
+    fn high_dpi_period_probe_rejects_other_ink_and_clipped_edges() {
+        let mut f = Frame {
+            area: (0, 0, 1536, 90),
+            data: vec![255; 1536 * 90 * 4],
+        };
+        let r = (18, 10, 1450, 54);
+        let text = "Please leave this area clear";
+        for y in 47..53 {
+            for x in 1472..1478 {
+                f.data[(y * 1536 + x) * 4..(y * 1536 + x) * 4 + 3].fill(0);
+            }
+        }
+        assert_eq!(f.period_candidate(r, text), Some((18, 10, 1468, 54)));
+        assert_eq!(f.period_candidate((78, 10, 1450, 54), text), None);
+        f.data[(21 * 1536 + 1472) * 4] = 0;
+        assert_eq!(f.period_candidate(r, text), None);
+    }
+    #[test]
     fn period_probe_requires_separated_baseline_ink_and_space() {
         let mut f = Frame {
             area: (0, 0, 140, 32),
@@ -2440,6 +2957,46 @@ mod tests {
         assert_eq!(f.period_candidate((40, 4, 100, 18), text), None);
         f.data[(7 * 140 + 113) * 4] = 0;
         assert_eq!(f.period_candidate(r, text), None);
+    }
+    #[test]
+    fn block_layout_requires_aligned_rows_on_flat_paper() {
+        let mut f = Frame {
+            area: (0, 0, 240, 150),
+            data: vec![255; 240 * 150 * 4],
+        };
+        assert!(plain_column(&f, false).is_none());
+        for row in [14, 62, 105] {
+            for y in row..row + 20 {
+                for x in 12..120 {
+                    if x % 5 != 0 {
+                        f.data[(y * 240 + x) * 4..(y * 240 + x) * 4 + 3].fill(0);
+                    }
+                }
+            }
+            assert_eq!(plain_column(&f, true), Some(20));
+            assert_eq!(plain_column(&f, false).is_some(), row != 14);
+        }
+        f.data[4 * (66 * 240 + 210)] = 0;
+        assert!(plain_column(&f, true).is_none());
+        f.data[4 * (66 * 240 + 210)] = 255;
+        for y in 54..62 {
+            f.data[(y * 240 + 30) * 4] = 0;
+        }
+        assert!(plain_column(&f, false).is_none());
+    }
+    #[test]
+    fn separate_controls_are_not_a_single_korean_label() {
+        let mut f = Frame {
+            area: (0, 0, 124, 30),
+            data: vec![255; 124 * 30 * 4],
+        };
+        for y in 8..20 {
+            for x in (5..45).chain(78..119) {
+                f.data[(y * 124 + x) * 4..(y * 124 + x) * 4 + 3].fill(0);
+            }
+        }
+        assert!(!single_label(&f, (5, 4, 114, 20)));
+        assert!(single_label(&f, (5, 4, 40, 20)));
     }
     #[test]
     fn korean_spacing_needs_visible_gaps_and_existing_breaks() {
@@ -2473,6 +3030,9 @@ mod tests {
         for (s, want) in [
             ("設定 を 開い て くだ さい 。", "設定を開いてください。"),
             ("USB 接続 を 24 V に 設定", "USB 接続を 24 V に設定"),
+            ("午後 4 時 に", "午後4時に"),
+            ("4 ト", "4 ト"),
+            ("ハ 7", "ハ 7"),
             ("설정을 열어 주세요.", "설정을 열어 주세요."),
             ("Open settings", "Open settings"),
         ] {
@@ -2732,6 +3292,117 @@ mod tests {
         assert!(translate::foreign("ログイン", 0))
     }
     #[test]
+    fn changed_strips_only_shrink_with_full_width_gutters() {
+        let mut frame = Frame {
+            area: (0, 0, 40, 120),
+            data: [7, 11, 19, 255].repeat(40 * 120),
+        };
+        let mut same = vec![true; 120];
+        same[50..70].fill(false);
+        assert_eq!(changed_bands(&frame, &same), [(40, 80)]);
+        frame.data[(44 * 40 + 39) * 4] = 0;
+        assert_eq!(changed_bands(&frame, &same), [(18, 80)]);
+        frame.data[75 * 40 * 4] = 0;
+        assert_eq!(changed_bands(&frame, &same), [(18, 102)]);
+        same[77] = false;
+        assert_eq!(changed_bands(&frame, &same), [(18, 102)]);
+        same.fill(false);
+        assert_eq!(changed_bands(&frame, &same), [(0, 120)]);
+    }
+    #[test]
+    fn side_updates_require_blank_gutters_and_every_pixel_of_the_retained_panel() {
+        let mut old = Frame {
+            area: (12, 5, 768, 220),
+            data: vec![255; 768 * 220 * 4],
+        };
+        let label = Line {
+            rect: (8, 78, 127, 20),
+            height: 20,
+            text: "Home".into(),
+            translated: String::new(),
+            cell: None,
+            color: 0,
+        };
+        old.data[(80 * 768 + 15) * 4] = 11;
+        let mut next = old.clone();
+        for y in 64..100 {
+            next.data[(y * 768 + 648) * 4] = 0;
+        }
+        let rows = std::slice::from_ref(&label);
+        let full = (0, 52, 768, 62);
+        assert_eq!(
+            changed_area(&next, &old, rows, 52, 114, 0),
+            (384, 52, 384, 62)
+        );
+        assert_eq!(changed_area(&next, &old, rows, 52, 114, 4), full);
+        let (kept, areas) = carry(&next, &old, rows).unwrap();
+        assert_eq!(kept, rows);
+        assert_eq!(areas[0].0, 384);
+        next.data[(97 * 768 + 12) * 4] = 42;
+        assert_eq!(changed_area(&next, &old, rows, 52, 114, 0), full);
+        next = old.clone();
+        next.data[(80 * 768 + 20) * 4] = 11;
+        assert_eq!(
+            changed_area(&next, &old, rows, 52, 114, 0),
+            (0, 52, 384, 62)
+        );
+        for x in 140..660 {
+            next.data[(100 * 768 + x) * 4] = 181;
+        }
+        assert_eq!(changed_area(&next, &old, rows, 52, 114, 0), full);
+    }
+    #[test]
+    fn moving_scrollbar_requires_exact_thumb_geometry() {
+        let mut f = Frame {
+            area: (0, 0, 400, 300),
+            data: vec![255; 400 * 300 * 4],
+        };
+        assert_eq!(scroll_thumb(&f), None);
+        for y in 40..128 {
+            for x in 391..396 {
+                f.data[(y * 400 + x) * 4..(y * 400 + x) * 4 + 3].fill(130);
+            }
+        }
+        let shape = scroll_thumb(&f);
+        assert_eq!(shape, Some((7, 11, 88, [130; 3])));
+        let mut moved = f.clone();
+        moved.data.copy_within(0..200 * 400 * 4, 32 * 400 * 4);
+        assert_eq!(scroll_thumb(&moved), shape);
+        moved.data[(112 * 400 + 393) * 4] = 1;
+        assert!(scroll_thumb(&moved).is_none());
+        f.data[(150 * 400 + 391) * 4..(150 * 400 + 391) * 4 + 3].fill(130);
+        assert!(scroll_thumb(&f).is_none());
+    }
+    #[test]
+    fn sparse_edits_do_not_force_a_complete_rescan() {
+        let old = Frame {
+            area: (0, 0, 128, 1200),
+            data: vec![245; 128 * 1200 * 4],
+        };
+        let mut next = Frame {
+            area: old.area,
+            data: old.data.clone(),
+        };
+        for y in [55, 365, 710, 1056] {
+            next.data[(y * 128 + 51) * 4] = 0;
+        }
+        let (kept, dirty) = carry(&next, &old, &[]).unwrap();
+        assert!(kept.is_empty());
+        assert_eq!(dirty.len(), 4);
+        for y in [55, 365, 710, 1056] {
+            assert!(dirty
+                .iter()
+                .any(|&(x, t, w, h)| x <= 51 && 51 < x + w && t <= y && y < t + h));
+        }
+        for y in 0..1200 {
+            if (y % 300) < 100 {
+                next.data[(y * 128 + 51) * 4] = 0;
+            }
+        }
+        assert!(carry(&next, &old, &[]).is_none());
+    }
+
+    #[test]
     fn changing_rows_and_scroll() {
         let mut frame = Frame {
             area: (0, 0, 100, 400),
@@ -2761,7 +3432,7 @@ mod tests {
         after.track(&revised, &mut on_screen);
         assert!(on_screen.is_empty());
         assert_eq!(kept[0].rect.1, 100);
-        assert!(bands[0].0 <= 300);
+        assert!(bands[0].1 <= 300);
         let mut tiny = frame.clone();
         tiny.data[400 * 211 + 13] = 7;
         let (kept, bands) = carry(&tiny, &frame, &[line]).unwrap();
@@ -2859,6 +3530,25 @@ mod tests {
         for (i, b) in blocks.iter().enumerate() {
             assert!(blocks[..i].iter().all(|a| overlap(a.rect, b.rect) == 0));
         }
+    }
+    #[test]
+    fn tall_picture_splits_only_in_verified_gutters() {
+        let mut f = Frame {
+            area: (0, 0, 1000, 1600),
+            data: vec![255; 1000 * 1600 * 4],
+        };
+        for y in 0..1600 {
+            if !(765..830).contains(&y) {
+                f.data[4 * (y * 1000 + 170)] = 0;
+            }
+        }
+        if std::thread::available_parallelism().is_ok_and(|n| n.get() >= 8) {
+            assert_eq!(picture_bands(&f), [(0, 800), (800, 1600)]);
+        }
+        for y in 765..830 {
+            f.data[4 * (y * 1000 + 170)] = 0;
+        }
+        assert!(picture_bands(&f).len() < 2);
     }
     #[test]
     fn no_reuse_for_a_different_monitor() {

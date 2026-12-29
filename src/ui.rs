@@ -34,7 +34,14 @@ const CLASS: &str = "OneKeyScreenTranslateRust";
 const REMOTE_HINT: &str = "开始后，控制条在屏幕底部中央。";
 const TRAY: u32 = WM_APP + 10;
 const WAKE: u32 = WM_APP + 11;
+const TRANSLATION_READY: u32 = WM_APP + 12;
 const STANDBY: usize = 2;
+const PREPARE_MANUAL: usize = 3;
+
+fn prepare_during_edit(cfg: &Config, length: i32) -> bool {
+    let minimum = if cfg.lang == 2 { 8 } else { 16 };
+    cfg.bundled() && cfg.lang <= 2 && (minimum..=16_000).contains(&length)
+}
 use crate::hotkeys::{self, set_keys, BASE};
 const GREY: u32 = 0xeef0f1;
 const DARK: u32 = 0x24292d;
@@ -60,6 +67,39 @@ enum Mode {
 enum Refresh {
     Settled,
     Continuous,
+}
+
+// Two identical captures are stronger evidence than a quiet sampled hash.
+// Limit the fast path to local work and leave the browser's delayed
+// accessibility check and the remote capture cadence alone.
+fn stable_local_scan(quiet: Duration, since_scan: Option<Duration>) -> bool {
+    quiet >= Duration::from_millis(24) && since_scan.is_none_or(|d| d >= Duration::from_millis(60))
+}
+
+// On small local windows start reading a new scene without waiting a
+// second tick. Another moving frame must settle before this can fire again.
+fn immediate_scan(
+    pixels: i64,
+    first: bool,
+    pending: bool,
+    since_change: Duration,
+    since_scan: Duration,
+) -> bool {
+    pixels <= 1_000_000
+        && (first
+            || !pending
+                && since_change >= Duration::from_millis(70)
+                && since_scan >= Duration::from_millis(75))
+}
+
+// When the last change cost less than half a sampling interval (e.g.
+// an overlay disappeared), let a small panel use the next capture.
+// A single expensive read puts subsequent motion back on the paced path.
+fn follow_cheap_scan(pixels: i64, pending: bool, cost: Duration, since_scan: Duration) -> bool {
+    !pending
+        && pixels <= 640_000
+        && cost < Duration::from_millis(12)
+        && since_scan >= Duration::from_millis(24)
 }
 
 // Use the first quiet interval after a change. Under continuous motion,
@@ -545,7 +585,9 @@ impl Form {
         }
         self.set(
             30,
-            if custom_file {
+            if self.pick(20) == 5 {
+                "轻量版需单独下载模型，当前支持兼容的 NVIDIA 显卡。"
+            } else if custom_file {
                 "模型放在 models\\hunyuan-engine，下面只填文件名。"
             } else if on {
                 "文字会发给所填服务。换地址后请重新填写密钥。"
@@ -641,7 +683,7 @@ impl Form {
                 f.label(30, "", (22, 14, 490, 27));
                 f.label(31, "翻译方式", (22, 53, 105, 28));
                 f.label(36, "外文种类", (22, 94, 105, 28));
-                f.choice(20, &MODES, c.mode, (136, 48, 375, 210));
+                f.choice(20, &MODES, c.mode, (136, 48, 375, 255));
                 f.choice(21, &NAMES, c.lang, (136, 89, 375, 310));
                 for (i, (name, t)) in [
                     ("接口地址", &c.url),
@@ -822,6 +864,7 @@ struct App {
     still: Instant,
     changed_since: Instant,
     last_scan: Instant,
+    scan_cost: Duration,
     refresh: Refresh,
     verify_scroll: Option<Instant>,
     hash: Vec<u32>,
@@ -874,9 +917,9 @@ impl App {
             4,
         );
         let cfg = if testing {
-            Config::default()
+            Config::default().installed(root)
         } else {
-            Config::load()
+            Config::load().installed(root)
         };
         let status = if !testing && cfg.key_error && !cfg.local() {
             "已保存的联网密钥无法读取，请在设置中重新填写。"
@@ -924,6 +967,7 @@ impl App {
             still: now,
             changed_since: now,
             last_scan: now,
+            scan_cost: Duration::MAX,
             refresh: Refresh::Settled,
             verify_scroll: None,
             hash: vec![],
@@ -945,6 +989,12 @@ impl App {
             picker_buf: None,
             started: false,
         };
+        // The result stays in the channel. The window message only wakes the
+        // UI, which still checks the task id and polls if posting ever fails.
+        let target = home as usize;
+        app.worker.on_output(move || {
+            PostMessageW(target as HWND, TRANSLATION_READY, 0, 0);
+        });
         if !testing {
             app.tray(NIM_ADD);
         }
@@ -988,8 +1038,18 @@ impl App {
     }
     unsafe fn schedule_standby(&self) {
         KillTimer(self.home, 1);
-        // A quick stop and restart can reuse the loaded model.
-        SetTimer(self.home, STANDBY, 15_000, None);
+        // Coalesce a switch between capture modes. An explicit stop in
+        // compact mode should return the video memory promptly.
+        let grace = if self.cfg.compact() { 250 } else { 15_000 };
+        SetTimer(self.home, STANDBY, grace, None);
+    }
+    unsafe fn form_standby(&self) {
+        // Keep the text controls intact and polling while the user reads.
+        // A new edit or result extends the burst without keeping the
+        // inference engine resident for the lifetime of the form.
+        if self.cfg.compact() && self.mode == Mode::Idle && self.form.is_some() {
+            SetTimer(self.home, STANDBY, 8_000, None);
+        }
     }
     unsafe fn open_home(&mut self) {
         if let Some(f) = &self.form {
@@ -1030,6 +1090,7 @@ impl App {
         self.drag = None;
         self.bar_drag = None;
         self.started = false;
+        self.scan_cost = Duration::MAX;
         for h in [self.bar, self.cover, self.picker] {
             ShowWindow(h, SW_HIDE);
         }
@@ -1053,7 +1114,12 @@ impl App {
         let before = GetForegroundWindow();
         self.stop(false);
         KillTimer(self.home, STANDBY);
-        SetTimer(self.home, 1, 55, None);
+        let interval = if self.cfg.local() && !self.cfg.remote_view {
+            30
+        } else {
+            55
+        };
+        SetTimer(self.home, 1, interval, None);
         self.form = None;
         self.bounds = bounds;
         if operation == 1 && IsWindowVisible(self.home) != 0 {
@@ -1065,6 +1131,11 @@ impl App {
         ShowWindow(self.home, SW_HIDE);
         // Never read our own controls if the tray reopens the UI during capture.
         SetWindowDisplayAffinity(self.home, WDA_EXCLUDEFROMCAPTURE);
+        // Overlap startup with the short delay for hiding our UI. Explicit
+        // selection and directly readable pages can skip model loading.
+        if operation == 2 || crate::web::browser().is_none() {
+            self.worker.prepare_screen(&self.cfg, operation == 2);
+        }
         if operation == 3 && before != self.home && self.good_window(before) {
             self.set_mode(Mode::Window(before));
             return;
@@ -1336,11 +1407,26 @@ impl App {
         } else {
             self.cfg.clone()
         };
+        if let (Work::Typed(text), Some(form)) = (&work, &self.form) {
+            if form.page == Page::Manual {
+                if let Some(answer) = crate::pipeline::ready_manual(text, &cfg) {
+                    // The previous epoch is already invalid. A late reply
+                    // from it cannot overwrite this edit.
+                    self.busy = false;
+                    self.retry = false;
+                    update_output(form.item(74), &answer, None);
+                    form.set(30, "翻译完成");
+                    self.say("翻译完成");
+                    return;
+                }
+            }
+        }
         if let Work::Screen(f) | Work::Browser(f, _) = &work {
             self.sample = Some(f.clone());
             self.lines.clear();
             self.dirty = false;
             self.last_scan = Instant::now();
+            self.scan_cost = Duration::MAX;
         }
         self.busy = true;
         self.retry = false;
@@ -1424,10 +1510,26 @@ impl App {
                 self.delayed_start(op)
             }
         }
+        let local = self.cfg.local() && !self.cfg.remote_view;
+        // Keep the idle rate low. Avoid repeatedly copying a full 4K bitmap
+        // on the GDI fallback path while a large window is moving.
+        let pixels = i64::from(self.bounds.2) * i64::from(self.bounds.3);
+        let cheap = local && (self.capture.verified || pixels <= 1_000_000);
+        let burst = local
+            && (cheap || pixels <= 2_500_000)
+            && (self.dirty
+                || self.changed_since.elapsed()
+                    < Duration::from_millis(if cheap { 1200 } else { 550 }));
+        let gap = if burst {
+            24
+        } else if self.dirty || cheap {
+            48
+        } else {
+            96
+        };
         if matches!(self.mode, Mode::Screen | Mode::Window(_))
             && self.form.is_none()
-            && self.last_capture.elapsed()
-                >= Duration::from_millis(if self.dirty { 48 } else { 96 })
+            && self.last_capture.elapsed() >= Duration::from_millis(gap)
         {
             self.last_capture = Instant::now();
             let follow = if let Mode::Window(h) = self.mode {
@@ -1458,6 +1560,9 @@ impl App {
                     self.cover,
                     self.bar,
                 )
+            } else if self.cfg.compact() {
+                self.capture
+                    .compact_frame(self.bounds, self.last.as_ref(), bar)
             } else {
                 self.capture.frame(
                     self.bounds,
@@ -1474,30 +1579,41 @@ impl App {
                     return;
                 }
             };
-            let sig = if self.last.as_ref().is_some_and(|old| Arc::ptr_eq(old, &f))
-                && !self.hash.is_empty()
-            {
-                self.hash.clone()
+            let first = self.hash.is_empty();
+            let identical = !first && self.last.as_ref().is_some_and(|old| Arc::ptr_eq(old, &f));
+            let sig = if identical {
+                Vec::new()
             } else if self.capture.dirty.is_empty() {
                 f.signature()
             } else {
                 f.update_signature(&self.hash, &self.capture.dirty)
             };
             let delta = sig.iter().zip(&self.hash).filter(|(a, b)| a != b).count();
-            let first = self.hash.is_empty();
             let moved = first
                 || delta > 0
-                || self
-                    .last
-                    .as_ref()
-                    .is_some_and(|old| !Arc::ptr_eq(old, &f) && !old.same_image(&f));
-            let lost = self.visible.iter().any(|l| {
-                !self
-                    .last
-                    .as_ref()
-                    .is_some_and(|old| old.matches_line(&f, l))
-            });
+                || !identical && self.last.as_ref().is_some_and(|old| !old.same_image(&f));
+            let lost = !identical
+                && self.visible.iter().any(|l| {
+                    !self
+                        .last
+                        .as_ref()
+                        .is_some_and(|old| old.matches_line(&f, l))
+                });
             let previous = self.last.replace(f.clone());
+            let immediate = local
+                && (moved || lost)
+                && (immediate_scan(
+                    pixels,
+                    first,
+                    self.dirty,
+                    self.changed_since.elapsed(),
+                    self.last_scan.elapsed(),
+                ) || follow_cheap_scan(
+                    pixels,
+                    self.dirty,
+                    self.scan_cost,
+                    self.last_scan.elapsed(),
+                ));
             if moved || lost {
                 if let Some(prev) = previous {
                     prev.track_hint(&f, &mut self.visible, self.capture.shift);
@@ -1542,17 +1658,30 @@ impl App {
                 }
             }
             if !self.busy && self.dirty {
-                if let Some(refresh) = refresh_due(
-                    self.still.elapsed(),
+                let quiet = self.still.elapsed();
+                let since_scan = self.started.then(|| self.last_scan.elapsed());
+                let refresh = refresh_due(
+                    quiet,
                     self.changed_since.elapsed(),
-                    self.started.then(|| self.last_scan.elapsed()),
+                    since_scan,
                     self.verify_scroll.is_some(),
-                ) {
+                )
+                .or_else(|| {
+                    (local
+                        && self.verify_scroll.is_none()
+                        && (immediate || !moved && !lost && stable_local_scan(quiet, since_scan))
+                        && crate::web::browser().is_none())
+                    .then_some(Refresh::Settled)
+                });
+                if let Some(refresh) = refresh {
                     self.submit(Work::Screen(f));
                     self.refresh = refresh;
                 }
             }
         }
+        self.receive_results();
+    }
+    unsafe fn receive_results(&mut self) {
         while let Ok((id, msg)) = self.worker.rx.try_recv() {
             if self.worker.epoch.load(std::sync::atomic::Ordering::Acquire) != id {
                 continue;
@@ -1596,7 +1725,11 @@ impl App {
                 }
                 Message::Done(result) => {
                     self.busy = false;
+                    self.form_standby();
                     self.retry = result.is_err();
+                    if !self.retry && matches!(self.mode, Mode::Screen | Mode::Window(_)) {
+                        self.scan_cost = self.last_scan.elapsed();
+                    }
                     if matches!(self.mode, Mode::Screen | Mode::Window(_))
                         && !self.dirty
                         && self.form.is_none()
@@ -1651,8 +1784,10 @@ impl App {
             &reader_text(&rows, 73, PARAGRAPH),
             &reader_text(&rows, 74, PARAGRAPH),
         ));
+        self.form_standby();
     }
     unsafe fn close_form(&mut self) {
+        KillTimer(self.home, PREPARE_MANUAL);
         if !self.form.as_ref().is_some_and(|f| f.page == Page::Read) {
             self.worker.interrupt();
             self.busy = false;
@@ -1686,17 +1821,31 @@ impl App {
             return;
         }
         if id == 73 && event == EN_CHANGE && f.page == Page::Manual {
-            self.worker.interrupt();
-            self.busy = false;
-            f.set(74, "");
-            f.set(
-                30,
-                if !self.cfg.local() {
-                    "按翻译后发送到联网服务。"
-                } else {
-                    "输入完成后点翻译。"
-                },
-            );
+            self.form_standby();
+            // Clear a previous translation immediately, once per edit.
+            // Avoid resetting two Win32 controls on every further keystroke.
+            if self.busy {
+                self.worker.interrupt();
+                self.busy = false;
+            }
+            let output = f.item(74);
+            if GetWindowTextLengthW(output) > 0 {
+                caption(output, "");
+            }
+            let prompt = if !self.cfg.local() {
+                "按翻译后发送到联网服务。"
+            } else {
+                "输入完成后点翻译。"
+            };
+            if f.get(30) != prompt {
+                f.set(30, prompt);
+            }
+            // Debounce typing without reading or translating the edit buffer.
+            if prepare_during_edit(&self.cfg, GetWindowTextLengthW(f.item(73))) {
+                SetTimer(self.home, PREPARE_MANUAL, 120, None);
+            } else {
+                KillTimer(self.home, PREPARE_MANUAL);
+            }
             return;
         }
         if event != 0 {
@@ -1758,6 +1907,7 @@ impl App {
                 if f.page == Page::Read {
                     self.close_form()
                 } else {
+                    KillTimer(self.home, PREPARE_MANUAL);
                     let s = f.get(73);
                     self.submit(Work::Typed(s))
                 }
@@ -2074,17 +2224,30 @@ impl App {
                 }
                 redraw(hw);
             }
+            WM_TIMER if hw == self.home && wp == PREPARE_MANUAL => {
+                KillTimer(self.home, PREPARE_MANUAL);
+                if !self.busy
+                    && self.form.as_ref().is_some_and(|f| {
+                        f.page == Page::Manual
+                            && prepare_during_edit(&self.cfg, GetWindowTextLengthW(f.item(73)))
+                    })
+                {
+                    self.worker.prepare_manual(&self.cfg);
+                    self.form_standby();
+                }
+            }
             WM_TIMER if hw == self.home && wp == STANDBY => {
                 KillTimer(self.home, STANDBY);
                 if self.mode == Mode::Idle
                     && self.deadline.is_none()
                     && !self.busy
-                    && self.form.is_none()
+                    && (self.form.is_none() || self.cfg.compact())
                 {
                     self.worker.standby();
                 }
             }
             WM_TIMER if hw == self.home && wp == 1 => self.poll(),
+            TRANSLATION_READY if hw == self.home => self.receive_results(),
             WM_COMMAND if in_form => self.form_event((wp & 65535) as i32, (wp >> 16) as u32),
             WM_HOTKEY => {
                 let id = wp as i32 - BASE;
@@ -2345,7 +2508,7 @@ pub unsafe fn run(root: &Path, preview: Option<&Path>) -> Result<()> {
         let task = Task {
             id: app.worker.interrupt(),
             work: Work::Screen(frame.clone()),
-            config: Config::default(),
+            config: app.cfg.clone(),
         };
         let id = task.id;
         app.worker.submit(task)?;
@@ -2623,6 +2786,50 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_bundled_manual_models_can_warm_up_without_the_text() {
+        let mut cfg = Config::default();
+        assert!(!prepare_during_edit(&cfg, 5));
+        assert!(prepare_during_edit(&cfg, 32));
+        assert!(!prepare_during_edit(&cfg, 16_001));
+        cfg.lang = 2;
+        cfg.mode = 3;
+        assert!(prepare_during_edit(&cfg, 9));
+        for mode in [1, 2, 4, 99] {
+            cfg.mode = mode;
+            assert!(!prepare_during_edit(&cfg, 120));
+        }
+        cfg.mode = 0;
+        cfg.lang = 3;
+        assert!(!prepare_during_edit(&cfg, 120));
+    }
+    #[test]
+    fn a_quick_refresh_can_only_advance_one_small_idle_panel() {
+        let ms = Duration::from_millis;
+        assert!(follow_cheap_scan(400_000, false, ms(5), ms(28)));
+        assert!(!follow_cheap_scan(400_000, false, ms(12), ms(28)));
+        assert!(!follow_cheap_scan(800_000, false, ms(5), ms(28)));
+        assert!(!follow_cheap_scan(400_000, true, ms(5), ms(28)));
+        assert!(!follow_cheap_scan(400_000, false, ms(5), ms(23)));
+    }
+    #[test]
+    fn first_frame_and_paced_window_changes_only() {
+        let ms = Duration::from_millis;
+        assert!(immediate_scan(600_000, true, true, ms(0), ms(0)));
+        assert!(!immediate_scan(2_000_000, true, false, ms(500), ms(500)));
+        assert!(!immediate_scan(600_000, false, true, ms(500), ms(500)));
+        assert!(!immediate_scan(600_000, false, false, ms(35), ms(90)));
+        assert!(!immediate_scan(600_000, false, false, ms(110), ms(70)));
+        assert!(immediate_scan(600_000, false, false, ms(110), ms(75)));
+    }
+    #[test]
+    fn confirmed_frames_do_not_rescan_every_tick() {
+        let ms = Duration::from_millis;
+        assert!(!stable_local_scan(ms(23), None));
+        assert!(stable_local_scan(ms(24), None));
+        assert!(!stable_local_scan(ms(40), Some(ms(59))));
+        assert!(stable_local_scan(ms(40), Some(ms(60))));
+    }
     #[test]
     fn a_refresh_can_finish_during_continuous_animation() {
         let ms = Duration::from_millis;

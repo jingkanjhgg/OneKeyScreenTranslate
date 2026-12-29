@@ -1,0 +1,37 @@
+#version 460
+#extension GL_GOOGLE_include_directive: require
+#include "common.glsl"
+
+#define QBITS 4
+#define LEVEL (1<<(QBITS-1))
+const uint pitch=uint(8*QBITS+4);
+layout(local_size_x=256) in;
+shared float scores[8];
+void main(){
+ uint ord=gl_WorkGroupID.y;
+ uint i=gl_SubgroupInvocationID,row=gl_WorkGroupID.x*8u+gl_SubgroupID;
+ uint token=(p[2+(ord>>2u)]>>((ord&3u)*8u))&255u;
+ bool valid=row<p[1];row=min(row,p[1]-1u);
+ float total=0.;
+ for(uint b=0u;b<8u;b++){
+uint a=(p[0]>>2u)+(row*8u+b)*pitch;
+    uint data=weights[a+i];
+    for(uint j=0u;j<4u;j++){
+        vec2 d=unpackHalf2x16(weights[a+pitch-4u+j]);
+        int v0=int((data>>(8u*j))&15u),v1=int((data>>(8u*j+4u))&15u);
+        uint idx=token*stride+normed+b*256u+64u*j+i;
+        total+=dot(vec2(temp[idx],temp[idx+32u])*d,vec2(v0-LEVEL,v1-LEVEL));
+    }
+
+ }
+ float score=subgroupAdd(total);
+ if(i==0u)scores[gl_SubgroupID]=valid?score:-3e38;
+ barrier();
+ if(gl_LocalInvocationID.x==0u){
+    uint idx=0;
+    for(uint j=1;j<8;j++){if(scores[j]>scores[idx])idx=j;}
+    uint o=ord*stride+4096u+gl_WorkGroupID.x*2u;
+    temp[o]=scores[idx];
+    temp[o+1]=uintBitsToFloat(gl_WorkGroupID.x*8u+idx);
+ }
+}
