@@ -14,6 +14,7 @@ pub(crate) use dib::Dib;
 mod japanese;
 mod subtitles;
 mod time_rows;
+mod viewport;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cell {
     pub ink: u32,
@@ -1455,8 +1456,6 @@ impl Reader {
     }
     fn raster(&mut self, frame: &Frame, photo: bool, (num, den): (i32, i32)) -> Result<Vec<Line>> {
         let (_, _, w, h) = frame.area;
-        let sw = w * num / den;
-        let sh = h * num / den;
         let avg: usize = frame
             .data
             .chunks_exact(4)
@@ -1486,22 +1485,46 @@ impl Reader {
             })
             .collect();
         let color_detail = colorful || color_edges(&gray, &frame.data, w as usize);
+        let mixed = !color_detail && !photo && has_mixed_polarity(&gray, w as usize, h as usize);
+        // Resolve chromatic strokes before sampling. Mixed panels at 150%
+        // desktop scale are normalized after downsampling, as before.
+        if !photo && (color_detail || num >= den && mixed) {
+            normalize_local_blocks(&mut gray, w as usize, h as usize, Some(&frame.data));
+        }
+        if num >= den && !photo && self.lang <= 1 {
+            controls::hide_graphics(frame, &mut gray);
+        }
+        let view = if !photo && self.lang <= 2 && !mixed && !color_detail {
+            viewport::plain(&gray, w, h, den)
+        } else {
+            None
+        };
+        let (x0, y0, width, height) = if let Some(v) = &view {
+            viewport::compact(&mut gray, w, v.area);
+            v.area
+        } else {
+            (0, 0, w, h)
+        };
+        let (num, den) = if num > den && view.as_ref().is_some_and(|v| v.native) {
+            (1, 1)
+        } else {
+            (num, den)
+        };
+        let sw = width * num / den;
+        let sh = height * num / den;
+        let bounds_in_frame = |bounds| {
+            let (x, y, bw, bh) = ocr_rect(bounds, width, height, (num, den));
+            (x + x0, y + y0, bw, bh)
+        };
         if num < den {
-            // Preserve chromatic strokes before reducing the frame. Once an
-            // equal-luminance edge is averaged into grayscale it cannot be
-            // recovered by a later threshold.
-            let mixed = !color_detail && has_mixed_polarity(&gray, w as usize, h as usize);
-            if color_detail {
-                normalize_local_blocks(&mut gray, w as usize, h as usize, Some(&frame.data));
-            }
             // Downsample 150% desktop pixels. Use weighted samples instead of discarding
             // thin strokes. Keep the inverse transform tied to the actual raster size.
             let mut small = vec![0u8; (sw * sh) as usize];
             for oy in 0..sh {
                 let y = (oy * 3 / 2) as usize;
                 let wy = if oy % 2 == 0 { 2 } else { 1 };
-                let a = &gray[y * w as usize..];
-                let b = &a[w as usize..];
+                let a = &gray[y * width as usize..];
+                let b = &a[width as usize..];
                 for ox in 0..sw {
                     let x = (ox * 3 / 2) as usize;
                     let wx = if ox % 2 == 0 { 2 } else { 1 };
@@ -1514,17 +1537,8 @@ impl Reader {
             if mixed {
                 normalize_local_blocks(&mut gray, sw as usize, sh as usize, None);
             }
-        } else {
-            // Normalize the local background before binarizing mixed dark/light or colored panels.
-            if !photo && (color_detail || has_mixed_polarity(&gray, w as usize, h as usize)) {
-                normalize_local_blocks(&mut gray, w as usize, h as usize, Some(&frame.data));
-            }
-            if !photo && self.lang <= 1 {
-                controls::hide_graphics(frame, &mut gray);
-            }
-            if num > den {
-                gray = enlarge(&gray, w as usize, h as usize, false)
-            }
+        } else if num > den {
+            gray = enlarge(&gray, width as usize, height as usize, false)
         }
         let mut out = vec![];
         let mut weak = Vec::new();
@@ -1539,7 +1553,7 @@ impl Reader {
         } else {
             None
         };
-        let block = column.is_some();
+        let block = column.is_some() || view.as_ref().is_some_and(|v| v.block);
         unsafe {
             let l = &self.lib;
             (l.TessBaseAPISetPageSegMode)(self.api, if block { 6 } else { 11 });
@@ -1578,8 +1592,7 @@ impl Reader {
                                 clean_english_ocr(&mut text);
                             }
                             let add = |out: &mut Vec<Line>, text: String, bounds: Area| {
-                                let rect @ (_, _, width, height) =
-                                    ocr_rect(bounds, w, h, (num, den));
+                                let rect @ (_, _, width, height) = bounds_in_frame(bounds);
                                 if width > 4 && height >= 5 {
                                     out.push(Line {
                                         rect,
@@ -1656,7 +1669,7 @@ impl Reader {
                                     }
                                     if s.eq_ignore_ascii_case("si") {
                                         if short_words.len() < 4 {
-                                            short_words.push(ocr_rect(bounds, w, h, (num, den)));
+                                            short_words.push(bounds_in_frame(bounds));
                                         }
                                     } else {
                                         add(&mut out, s, bounds);
@@ -2345,6 +2358,15 @@ fn clean_english_ocr(s: &mut String) {
                 | "do"
                 | "don't"
                 | "can't"
+                | "could"
+                | "couldn't"
+                | "didn't"
+                | "haven't"
+                | "hadn't"
+                | "wouldn't"
+                | "shouldn't"
+                | "won't"
+                | "wasn't"
                 | "just"
         ) || (next.len() >= 5
             && next.ends_with("ed")
@@ -3676,6 +3698,14 @@ mod tests {
     fn english_ocr_repairs_require_sentence_or_ui_context() {
         for (s, t) in [
             ("| can finish this today.", "I can finish this today."),
+            (
+                "| couldn't hear what he said.",
+                "I couldn't hear what he said.",
+            ),
+            (
+                "l haven't finished the report.",
+                "I haven't finished the report.",
+            ),
             (
                 "lf you need help, contact us.",
                 "If you need help, contact us.",
