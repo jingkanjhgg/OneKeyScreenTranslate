@@ -11,7 +11,11 @@ layout(set=0,binding=0,std430) buffer Out{uint dst[];};
 void main(){
     uint i=gl_SubgroupInvocationID;
     uint b=gl_WorkGroupID.x*4u+gl_SubgroupID;
-    uint a=b*210u;
+    // Initial upload selects rows directly from the unmodified file
+    // window. Later requests supply a dense set of extra rows.
+    uint block=b;
+    if(p[1]!=0u)block=host[p[1]+(b>>3u)]*8u+(b&7u);
+    uint a=block*210u;
     float scale=unpackHalf2x16(host[(a+208u)>>2u]>>((a&2u)*8u)).x;
     uint origin=p[0]+b*pitch;
     uint val=0u;

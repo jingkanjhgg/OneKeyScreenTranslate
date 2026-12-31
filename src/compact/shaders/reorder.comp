@@ -15,7 +15,8 @@ void main(){
  if(tile>=p[2])return;
  uint n=p[1];
  uint block=((tile/n)*16u+(lane>>2u))*n+tile%n;
- uint addr=block*21u;
+ // p[3] locates this tensor within the current upload, in half-words.
+ uint addr=p[3]+block*21u;
  uint dst=p[0]+tile*168u;
  uint part=(lane&3u)*4u;
  uint signmask=0u,sc=0u;

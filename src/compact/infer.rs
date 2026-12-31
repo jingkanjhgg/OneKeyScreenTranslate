@@ -87,76 +87,61 @@ impl Model {
         kernel!("rope");
         kernel!("top");
         kernel!("vec");
-        // Stream rows in file order. Packed Q6_K vectors are read directly
-        // into staging, hashed, then compacted there before uploading.
         file.read_exact(&mut g.host()[..8192])?;
-        check.add(&g.host()[..8192])?;
-        g.transfer(0, BYTES, 8192)?;
-        let step = g.host().len() / ROW;
-        let mut first = 0;
+        g.start()?;
+        g.copy_weights(0, BYTES as u64, 8192);
+        g.upload(8192, &mut check)?;
+
+        // Keep the source window unchanged for hashing. The row numbers
+        // occupy the unused tail of the same 4 MiB staging allocation.
+        let step = g.host().len() / (ROW + 4);
         let mut wrote = 0;
-        while first < 120818 {
+        for first in (0..120818).step_by(step) {
             if cancelled() {
                 return Err("已停止".into());
             }
             let count = (120818 - first).min(step);
-            let host = g.host();
-            file.read_exact(&mut host[..count * ROW])?;
-            check.add(&host[..count * ROW])?;
-            let mut within = 0;
-            while let Some(&id) = vocab.get(wrote + within) {
-                let local = id as usize - first;
-                if local >= count {
-                    break;
-                }
-                if local != within {
-                    host.copy_within(local * ROW..(local + 1) * ROW, within * ROW)
-                }
-                within += 1;
+            let bytes = count * ROW;
+            let (window, indices) = g.host().split_at_mut(bytes);
+            file.read_exact(window)?;
+            let rows = vocab[wrote..].partition_point(|&id| (id as usize) < first + count);
+            for (dst, &id) in indices.chunks_exact_mut(4).zip(&vocab[wrote..wrote + rows]) {
+                dst.copy_from_slice(&(id - first as u32).to_le_bytes());
             }
-            if within != 0 {
-                pack_rows(&g, wrote, within)?
+            if rows != 0 {
+                g.start()?;
+                project(&g, wrote, rows, bytes / 4);
+                g.upload(bytes, &mut check)?;
+                wrote += rows;
+            } else {
+                check.add(window)?;
             }
-            first += count;
-            wrote += within;
         }
         assert_eq!(wrote, vocab.len());
-
         if file.stream_position()? != BODY {
             return Err("模型布局不匹配".into());
         }
-        // Tuples are (offset in 32-bit words, 256-element blocks per row,
-        // rows). A zero block count denotes a raw FP32 norm of the given
-        // byte length. The GPU transposes codes in place of expansion.
+        // Two independent windows per layer. Each holds whole tensors,
+        // including raw norm weights. Every dispatch writes disjoint bytes.
         for layer in 0..32u32 {
             if cancelled() {
                 return Err("已停止".into());
             }
-            for (ptr, n, rows) in [
-                (0, 8, 512),
-                (43008, 0, 8704),
-                (45184, 8, 2048),
-                (217216, 8, 2048),
-                (389248, 0, 512),
-                (389376, 8, 512),
-                (432384, 24, 2048),
-                (948480, 8, 6144),
-                (1464576, 0, 8192),
-                (1466624, 8, 6144),
-            ] {
-                let num = if n == 0 { rows } else { rows * n * 42 } as usize;
-                file.read_exact(&mut g.host()[..num])?;
-                check.add(&g.host()[..num])?;
-                let off = layer * STRIDE + ptr;
-                if n == 0 {
-                    g.transfer(0, off as usize * 4, num)?;
-                } else {
-                    let tiles = rows * n / 16;
-                    g.start()?;
-                    g.invoke("reorder", [tiles / 4, 1, 1], &[off, n, tiles]);
-                    g.sync();
-                    g.flush()?;
+            for (range, tensors) in layer_windows() {
+                let bytes = range.len() * 4;
+                file.read_exact(&mut g.host()[..bytes])?;
+                g.start()?;
+                for &(ptr, n, rows) in tensors {
+                    let src = ptr - range.start;
+                    let dst = layer * STRIDE + ptr;
+                    if n == 0 {
+                        g.copy_weights(src as u64 * 4, dst as u64 * 4, rows as u64);
+                    } else {
+                        let tiles = rows * n / 16;
+                        g.invoke("reorder", [tiles / 4, 1, 1], &[dst, n, tiles, src * 2]);
+                    }
                 }
+                g.upload(bytes, &mut check)?;
             }
         }
         check.verify()?;
@@ -346,15 +331,39 @@ impl Model {
     }
 }
 
-// Keep the verified Q6_K file intact. Convert only the active rows on the GPU.
-fn pack_rows(g: &Compute, offset: usize, rows: usize) -> R<()> {
-    g.start()?;
+// (offset in 32-bit words, blocks per row, rows). A zero block count
+// denotes a raw norm tensor whose final field counts bytes.
+type Tensor = (u32, u32, u32);
+fn layer_windows() -> [(std::ops::Range<u32>, &'static [Tensor]); 2] {
+    [
+        (
+            0..948480,
+            &[
+                (0, 8, 512),
+                (43008, 0, 8704),
+                (45184, 8, 2048),
+                (217216, 8, 2048),
+                (389248, 0, 512),
+                (389376, 8, 512),
+                (432384, 24, 2048),
+            ],
+        ),
+        (
+            948480..STRIDE,
+            &[(948480, 8, 6144), (1464576, 0, 8192), (1466624, 8, 6144)],
+        ),
+    ]
+}
+fn project(g: &Compute, offset: usize, rows: usize, indices: usize) {
     g.invoke(
         "project",
         [rows as u32 * 2, 1, 1],
-        &[((HEAD + offset * PACKED) / 4) as u32],
+        &[((HEAD + offset * PACKED) / 4) as u32, indices as u32],
     );
-    g.sync();
+}
+fn pack_rows(g: &Compute, offset: usize, rows: usize) -> R<()> {
+    g.start()?;
+    project(g, offset, rows, 0);
     g.flush()
 }
 fn read_row(file: &File, id: u32, row: &mut [u8]) -> R<()> {
@@ -368,4 +377,31 @@ fn read_row(file: &File, id: u32, row: &mut [u8]) -> R<()> {
         written += n;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn uploads_cover_exactly_the_original_checkpoint() {
+        let mut pos = 0;
+        for (range, tensors) in layer_windows() {
+            assert_eq!(pos, range.start);
+            assert!(range.len() * 4 <= 4 * 1024 * 1024);
+            for &(start, blocks, rows) in tensors {
+                assert_eq!(start, pos);
+                if blocks == 0 {
+                    assert_eq!(rows % 4, 0);
+                    pos += rows / 4;
+                } else {
+                    assert_eq!(blocks * rows % 64, 0);
+                    pos += blocks * rows * 42 / 4;
+                }
+            }
+            assert_eq!(range.end, pos);
+        }
+        assert_eq!(pos * 32 * 4, BYTES as u32);
+        assert_eq!(EMB + 120818 * ROW as u64, BODY);
+        assert_eq!(BODY + BYTES as u64, 461860800);
+    }
 }

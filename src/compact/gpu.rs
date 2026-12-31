@@ -418,17 +418,24 @@ impl Compute {
         }
         Ok(())
     }
-    pub fn flush(&self) -> R<()> {
+    fn finish(&self, upload: bool) -> R<()> {
         unsafe {
             let d = &self.device;
-            // Make both the readback and retained KV visible across submissions.
+            // Normal inference writes readback and KV. An upload can also
+            // contain unmodified norm tensors copied by the transfer stage.
+            let mut stage = vk::PipelineStageFlags::COMPUTE_SHADER;
+            let mut writes = vk::AccessFlags::SHADER_WRITE;
+            if upload {
+                stage |= vk::PipelineStageFlags::TRANSFER;
+                writes |= vk::AccessFlags::TRANSFER_WRITE;
+            }
             d.cmd_pipeline_barrier(
                 self.list,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
+                stage,
                 vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::COMPUTE_SHADER,
                 vk::DependencyFlags::empty(),
                 &[vk::MemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                    .src_access_mask(writes)
                     .dst_access_mask(
                         vk::AccessFlags::HOST_READ
                             | vk::AccessFlags::SHADER_READ
@@ -439,11 +446,31 @@ impl Compute {
             );
             d.end_command_buffer(self.list)?;
         }
+        Ok(())
+    }
+    pub fn flush(&self) -> R<()> {
+        self.finish(false)?;
         self.submit()
+    }
+    // These uploads only READ staging. Hash the original bytes, in file
+    // order, while the queue processes them. Even a hash error must wait
+    // for the fence before the staging buffer can be reused or unmapped.
+    pub fn upload(&self, bytes: usize, hash: &mut super::hash::Check) -> R<()> {
+        assert!(bytes <= IO_BYTES as usize);
+        self.finish(true)?;
+        self.enqueue()?;
+        let data = unsafe { std::slice::from_raw_parts(self.mapped, bytes) };
+        let result = hash.add(data);
+        self.wait()?;
+        result
     }
     // The previous submission has completed before the caller can change
     // host-visible token ids, slot paths or the command list.
     pub fn submit(&self) -> R<()> {
+        self.enqueue()?;
+        self.wait()
+    }
+    fn enqueue(&self) -> R<()> {
         unsafe {
             let d = &self.device;
             d.reset_fences(&[self.ready])?;
@@ -452,7 +479,13 @@ impl Compute {
                 &[vk::SubmitInfo::default().command_buffers(&[self.list])],
                 self.ready,
             )?;
-            d.wait_for_fences(&[self.ready], true, 5_000_000_000)?;
+        }
+        Ok(())
+    }
+    fn wait(&self) -> R<()> {
+        unsafe {
+            self.device
+                .wait_for_fences(&[self.ready], true, 5_000_000_000)?;
         }
         Ok(())
     }
@@ -496,37 +529,21 @@ impl Compute {
     pub fn host(&mut self) -> &mut [u8] {
         unsafe { std::slice::from_raw_parts_mut(self.mapped, IO_BYTES as usize) }
     }
-    pub fn transfer(&self, index: usize, offset: usize, count: usize) -> R<()> {
-        assert!(
-            index < 3
-                && offset + count <= self.bufs[index].size as usize
-                && count <= IO_BYTES as usize
-                && count % 4 == 0
-        );
-        self.start()?;
+    pub fn copy_weights(&self, from: u64, to: u64, count: u64) {
+        assert!(from + count <= IO_BYTES && to + count <= self.bufs[0].size);
+        assert_eq!((from | to | count) % 4, 0);
         unsafe {
             let region = [vk::BufferCopy::default()
-                .size(count as u64)
-                .dst_offset(offset as u64)];
+                .src_offset(from)
+                .size(count)
+                .dst_offset(to)];
             self.device.cmd_copy_buffer(
                 self.list,
                 self.bufs[3].handle,
-                self.bufs[index].handle,
+                self.bufs[0].handle,
                 &region,
             );
-            self.device.cmd_pipeline_barrier(
-                self.list,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::DependencyFlags::empty(),
-                &[vk::MemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::SHADER_READ)],
-                &[],
-                &[],
-            );
         }
-        self.flush()
     }
 }
 impl Drop for Compute {
