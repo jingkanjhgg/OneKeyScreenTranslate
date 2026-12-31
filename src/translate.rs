@@ -2391,6 +2391,11 @@ pub fn stream_local(
 pub fn batch(server: &Server, cfg: &Config, inputs: &[String]) -> Result<HashMap<String, String>> {
     let mut out = HashMap::new();
     if cfg.mode != crate::config::Profile::Chat {
+        if let [source] = inputs {
+            let answer = hy(server, source, &terms(source, &cfg.glossary))?;
+            out.insert(source.clone(), answer);
+            return Ok(out);
+        }
         std::thread::scope(|scope| {
             let jobs: Vec<_> = inputs
                 .iter()

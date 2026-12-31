@@ -435,7 +435,7 @@ impl Pipeline {
                 if s.chars().count() > 16000 {
                     return Err("一次最多翻译 16000 字，请分几次翻译。".into());
                 }
-                text_parts = typed_parts(s);
+                text_parts = translation_parts(s, cfg);
             }
         }
         let pieces = if screen {
@@ -546,6 +546,16 @@ impl Pipeline {
         if cfg.local() && count > 1 {
             let mut last = None;
             let mut failure = None;
+            // A single paragraph needs only a few simultaneous sentences.
+            // Keep larger screen batches and multi-line documents unchanged.
+            let mut paragraph;
+            let server = if cfg.compact() && !screen && count > 4 && !text_parts.contains(&"\r\n") {
+                paragraph = server.clone();
+                paragraph.slots = 4;
+                &paragraph
+            } else {
+                &*server
+            };
             let lead = prioritize_first_result(&mut pending, server.slots, quick_start);
             translate::stream_local(server, cfg, &pending, lead, cancelled, |text, value| {
                 let Some(guard) = begin_write() else { return };
@@ -780,7 +790,7 @@ pub(crate) fn ready_manual(text: &str, cfg: &Config) -> Option<String> {
         return None;
     }
     let mut answer = String::with_capacity(text.len());
-    for part in manual_pieces(&typed_parts(text), cfg) {
+    for part in manual_pieces(&translation_parts(text, cfg), cfg) {
         if let Some(t) = part.fixed() {
             answer.push_str(t);
         } else {
@@ -790,25 +800,124 @@ pub(crate) fn ready_manual(text: &str, cfg: &Config) -> Option<String> {
     Some(answer)
 }
 
+// Long paragraphs can contain several unrelated numbers or negations.
+// Validate each sentence independently, so one bad result cannot discard
+// the entire paragraph. Leave short text and custom terminology intact.
+fn translation_parts<'a>(text: &'a str, cfg: &Config) -> Vec<&'a str> {
+    if !cfg.compact() || cfg.lang > 2 || !cfg.glossary.trim().is_empty() || text.len() < 144 {
+        return typed_parts(text);
+    }
+    split_lines(text, Some(cfg.lang))
+}
+
+fn sentences<'a>(text: &'a str, lang: usize, out: &mut Vec<&'a str>) -> bool {
+    if text.len() < 144
+        || text.contains([
+            '"', '“', '”', '「', '」', '『', '』', '(', ')', '（', '）', '{', '}',
+        ])
+        || translate::verbatim(text)
+    {
+        return false;
+    }
+    let jp = matches!(lang, 0 | 2) && text.chars().any(|c| matches!(c,'ぁ'..='ヿ'|'ｦ'..='ﾟ'));
+    if (jp && text.chars().count() < 68)
+        || (!jp && (lang == 2 || text.len() < 160 || !translate::has_latin_pair(text)))
+    {
+        return false;
+    }
+    let mut boundaries = Vec::new();
+    let mut from = 0;
+    for (i, c) in text.char_indices() {
+        let end = i + c.len_utf8();
+        let tail = &text[end..];
+        if jp {
+            if !matches!(c, '。' | '！' | '？') || tail.starts_with(['。', '！', '？', '…'])
+            {
+                continue;
+            }
+        } else {
+            if !matches!(c, '.' | '?' | '!')
+                || !tail.starts_with(char::is_whitespace)
+                || !tail
+                    .trim_start()
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_uppercase)
+            {
+                continue;
+            }
+            if c == '.' {
+                let last = text[from..i]
+                    .split_whitespace()
+                    .next_back()
+                    .unwrap_or_default();
+                if last.len() <= 1
+                    || last.contains('.')
+                    || matches!(
+                        last.to_ascii_lowercase().as_str(),
+                        "mr" | "mrs"
+                            | "ms"
+                            | "dr"
+                            | "st"
+                            | "jr"
+                            | "sr"
+                            | "prof"
+                            | "rev"
+                            | "co"
+                            | "inc"
+                            | "ltd"
+                            | "no"
+                            | "vs"
+                            | "etc"
+                            | "fig"
+                            | "dept"
+                            | "mt"
+                            | "ave"
+                    )
+                {
+                    continue;
+                }
+            }
+        }
+        if end - from < 12 || tail.trim_start().len() < 12 {
+            continue;
+        }
+        let next = text.len() - tail.trim_start().len();
+        boundaries.push((end, next));
+        from = next;
+    }
+    // Keep adjacent pairs together. A run of complete sentences offers
+    // enough parallel work to justify splitting the paragraph.
+    if boundaries.len() < 2 {
+        return false;
+    }
+    let mut from = 0;
+    for (end, next) in boundaries {
+        append_chunks(&text[from..end], out);
+        if next > end {
+            out.push(&text[end..next]);
+        }
+        from = next;
+    }
+    append_chunks(&text[from..], out);
+    true
+}
+
 // Keep the original separators. Splitting a long line for the model must not
 // insert a line break into the result or discard indentation and empty lines.
 fn typed_parts(text: &str) -> Vec<&str> {
+    split_lines(text, None)
+}
+
+fn split_lines(text: &str, lang: Option<usize>) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut remaining = text;
     while !remaining.is_empty() {
         let i = remaining.find(['\r', '\n']).unwrap_or(remaining.len());
-        let mut rest = &remaining[..i];
+        let line = &remaining[..i];
         remaining = &remaining[i..];
-        while !rest.is_empty() {
-            let body = rest.trim_start();
-            if body.len() != rest.len() {
-                parts.push(&rest[..rest.len() - body.len()]);
-                rest = body;
-                continue;
-            }
-            let part = typed_chunk(rest).trim_end();
-            parts.push(part);
-            rest = &rest[part.len()..];
+        if !lang.is_some_and(|lang| sentences(line, lang, &mut parts)) {
+            append_chunks(line, &mut parts);
         }
         if !remaining.is_empty() {
             parts.push("\r\n");
@@ -818,6 +927,20 @@ fn typed_parts(text: &str) -> Vec<&str> {
         }
     }
     parts
+}
+
+fn append_chunks<'a>(mut rest: &'a str, parts: &mut Vec<&'a str>) {
+    while !rest.is_empty() {
+        let body = rest.trim_start();
+        if body.len() != rest.len() {
+            parts.push(&rest[..rest.len() - body.len()]);
+            rest = body;
+            continue;
+        }
+        let part = typed_chunk(rest).trim_end();
+        parts.push(part);
+        rest = &rest[part.len()..];
+    }
 }
 
 fn typed_chunk(text: &str) -> &str {
@@ -1244,6 +1367,47 @@ mod tests {
         assert_eq!(output, "\r\n  保存 \r\n\t \r\n\t长句打开\r\n保存\r\n\r\n");
     }
 
+    #[test]
+    fn independent_sentences_keep_separators_abbreviations_and_numbers() {
+        let mut cfg = Config::default();
+        let one = "Meet Dr. Brown at the station just before the eight o'clock train.";
+        let two = "The tickets cost $12.50 each at the station and $10 online.";
+        let three = "A sign next to the main exit shows the current platform.";
+        let text = format!("  {one}  {two}\t{three}\r\n\r\n{three} ");
+        let parts = translation_parts(&text, &cfg);
+        assert_eq!(parts.concat(), text);
+        assert_eq!(
+            parts,
+            ["  ", one, "  ", two, "\t", three, "\r\n", "\r\n", three, " "]
+        );
+        let text = format!("{one} {two} {three}");
+        cfg.lang = 2;
+        assert_eq!(translation_parts(&text, &cfg), [text.as_str()]);
+        cfg.lang = 0;
+        cfg.glossary = "station=车站".into();
+        assert_eq!(translation_parts(&text, &cfg), [text.as_str()]);
+        cfg.glossary.clear();
+        cfg.mode = crate::config::Profile::Chat;
+        assert_eq!(translation_parts(&text, &cfg), [text.as_str()]);
+    }
+    #[test]
+    fn do_not_break_quotes_or_let_distant_sentences_split_words_at_the_limit() {
+        let cfg = Config::default();
+        let quoted="The screen says “Ready. Press Enter to continue.” The light must be green. The cover must be in place before you turn on the machine. Ask the operator for help if the screen is still blank.";
+        assert_eq!(translation_parts(quoted, &cfg), [quoted]);
+        let sentence = "Letters will be delivered to the apartment building on weekdays.";
+        let text = [sentence; 12].join(" ");
+        let parts = translation_parts(&text, &cfg);
+        assert_eq!(parts.concat(), text);
+        assert_eq!(parts.iter().filter(|&&x| x == sentence).count(), 12);
+        let jp = "乗り換えには少なくとも15分必要です。";
+        let text = jp.repeat(6);
+        assert_eq!(translation_parts(&text, &cfg), [jp; 6]);
+        let long = format!("{} {} {}", "a".repeat(768), sentence, sentence);
+        let parts = translation_parts(&long, &cfg);
+        assert_eq!(parts.concat(), long);
+        assert!(parts.iter().all(|s| s.chars().count() <= 360));
+    }
     #[test]
     fn typed_preserves_cr_crlf_and_right_quotes() {
         assert_eq!(
