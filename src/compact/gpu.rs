@@ -190,53 +190,76 @@ impl Compute {
             Ok(s)
         }
     }
-    unsafe fn setup(&mut self, sizes: [u64; 3], q: u32) -> R<()> {
+    // Install fields directly into Buf so partial setup can be cleaned up
+    // by Drop even if allocation, binding, or mapping fails.
+    unsafe fn allocate(&mut self, j: usize, bytes: u64) -> R<()> {
         let d = &self.device;
+        let b = &mut self.bufs[j];
         let flags = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-        for (j, b) in self.bufs.iter_mut().enumerate() {
-            b.size = if j < 3 { sizes[j] } else { IO_BYTES };
-            let usage = vk::BufferUsageFlags::STORAGE_BUFFER
-                | vk::BufferUsageFlags::TRANSFER_SRC
-                | vk::BufferUsageFlags::TRANSFER_DST;
-            b.handle = d.create_buffer(
-                &vk::BufferCreateInfo::default()
-                    .size(b.size)
-                    .usage(usage)
-                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
-                None,
-            )?;
-            let req = d.get_buffer_memory_requirements(b.handle);
-            let kind = if j == 3 {
-                flags
-            } else {
-                vk::MemoryPropertyFlags::DEVICE_LOCAL
-            };
-            let i = (0..self.kinds.memory_type_count)
-                .filter(|&i| {
-                    req.memory_type_bits & (1 << i) != 0
-                        && self.kinds.memory_types[i as usize]
-                            .property_flags
-                            .contains(kind)
-                })
-                .max_by_key(|&i| {
-                    let k = self.kinds.memory_types[i as usize].property_flags;
-                    if j == 3 {
-                        k.contains(vk::MemoryPropertyFlags::HOST_CACHED)
-                    } else {
-                        !k.contains(flags)
-                    }
-                })
-                .ok_or("buffer type")?;
-            b.mem = d.allocate_memory(
-                &vk::MemoryAllocateInfo::default()
-                    .allocation_size(req.size)
-                    .memory_type_index(i),
-                None,
-            )?;
-            d.bind_buffer_memory(b.handle, b.mem, 0)?;
+        b.size = bytes;
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST;
+        b.handle = d.create_buffer(
+            &vk::BufferCreateInfo::default()
+                .size(b.size)
+                .usage(usage)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE),
+            None,
+        )?;
+        let req = d.get_buffer_memory_requirements(b.handle);
+        let kind = if j == 3 {
+            flags
+        } else {
+            vk::MemoryPropertyFlags::DEVICE_LOCAL
+        };
+        let i = (0..self.kinds.memory_type_count)
+            .filter(|&i| {
+                req.memory_type_bits & (1 << i) != 0
+                    && self.kinds.memory_types[i as usize]
+                        .property_flags
+                        .contains(kind)
+            })
+            .max_by_key(|&i| {
+                let k = self.kinds.memory_types[i as usize].property_flags;
+                if j == 3 {
+                    k.contains(vk::MemoryPropertyFlags::HOST_CACHED)
+                } else {
+                    !k.contains(flags)
+                }
+            })
+            .ok_or("buffer type")?;
+        b.mem = d.allocate_memory(
+            &vk::MemoryAllocateInfo::default()
+                .allocation_size(req.size)
+                .memory_type_index(i),
+            None,
+        )?;
+        d.bind_buffer_memory(b.handle, b.mem, 0)?;
+
+        if j == 3 {
+            self.mapped = d.map_memory(b.mem, 0, bytes, vk::MemoryMapFlags::empty())? as *mut u8;
         }
-        self.mapped =
-            d.map_memory(self.bufs[3].mem, 0, IO_BYTES, vk::MemoryMapFlags::empty())? as *mut u8;
+        Ok(())
+    }
+    unsafe fn describe(&self, j: usize) {
+        let d = &self.device;
+        let b = &self.bufs[j];
+        let bi = [vk::DescriptorBufferInfo::default()
+            .buffer(b.handle)
+            .range(b.size)];
+        let write = vk::WriteDescriptorSet::default()
+            .dst_set(self.set)
+            .dst_binding(j as u32)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&bi);
+        d.update_descriptor_sets(&[write], &[]);
+    }
+    unsafe fn setup(&mut self, sizes: [u64; 3], q: u32) -> R<()> {
+        for (j, size) in sizes.into_iter().chain([IO_BYTES]).enumerate() {
+            self.allocate(j, size)?;
+        }
+        let d = &self.device;
         let stage = vk::ShaderStageFlags::COMPUTE;
         let ty = vk::DescriptorType::STORAGE_BUFFER;
         let bind = (0..4)
@@ -268,16 +291,8 @@ impl Compute {
                 .descriptor_pool(self.pool)
                 .set_layouts(&sets),
         )?[0];
-        for (j, b) in self.bufs.iter().enumerate() {
-            let bi = [vk::DescriptorBufferInfo::default()
-                .buffer(b.handle)
-                .range(b.size)];
-            let write = vk::WriteDescriptorSet::default()
-                .dst_set(self.set)
-                .dst_binding(j as u32)
-                .descriptor_type(ty)
-                .buffer_info(&bi);
-            d.update_descriptor_sets(&[write], &[]);
+        for j in 0..self.bufs.len() {
+            self.describe(j);
         }
         let ranges = [vk::PushConstantRange::default().size(64).stage_flags(stage)];
         self.layout = d.create_pipeline_layout(
@@ -302,50 +317,30 @@ impl Compute {
         Ok(())
     }
     pub fn capacity(&mut self, bytes: u64) -> R<()> {
-        let index = 2;
+        self.replace_buffer(2, bytes)
+    }
+    pub fn finish_uploads(&mut self, bytes: u64) -> R<()> {
+        self.replace_buffer(3, bytes)
+    }
+    // Call only after the previous fence. Destroy the old allocation
+    // before growing the next, so the two pools never coexist.
+    fn replace_buffer(&mut self, index: usize, bytes: u64) -> R<()> {
         if self.bufs[index].size == bytes {
             return Ok(());
         }
         unsafe {
             let d = &self.device;
-            d.reset_command_pool(self.cmds, vk::CommandPoolResetFlags::RELEASE_RESOURCES)?;
+            d.reset_command_pool(self.cmds, vk::CommandPoolResetFlags::empty())?;
             let b = &mut self.bufs[index];
+            if index == 3 && !self.mapped.is_null() {
+                d.unmap_memory(b.mem);
+                self.mapped = ptr::null_mut();
+            }
             d.destroy_buffer(b.handle, None);
             d.free_memory(b.mem, None);
             *b = Buf::default();
-            b.handle = d.create_buffer(
-                &vk::BufferCreateInfo::default()
-                    .size(bytes)
-                    .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
-                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
-                None,
-            )?;
-            let req = d.get_buffer_memory_requirements(b.handle);
-            let i = (0..self.kinds.memory_type_count)
-                .find(|&i| {
-                    req.memory_type_bits & (1 << i) != 0
-                        && self.kinds.memory_types[i as usize]
-                            .property_flags
-                            .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-                })
-                .ok_or("KV memory")?;
-            b.mem = d.allocate_memory(
-                &vk::MemoryAllocateInfo::default()
-                    .allocation_size(req.size)
-                    .memory_type_index(i),
-                None,
-            )?;
-            d.bind_buffer_memory(b.handle, b.mem, 0)?;
-            b.size = bytes;
-            let bi = [vk::DescriptorBufferInfo::default()
-                .buffer(b.handle)
-                .range(bytes)];
-            let write = vk::WriteDescriptorSet::default()
-                .dst_set(self.set)
-                .dst_binding(index as u32)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(&bi);
-            d.update_descriptor_sets(&[write], &[]);
+            self.allocate(index, bytes)?;
+            self.describe(index);
         }
         Ok(())
     }
@@ -461,7 +456,7 @@ impl Compute {
     // order, while the queue processes them. Even a hash error must wait
     // for the fence before the staging buffer can be reused or unmapped.
     pub fn upload(&self, bytes: usize, hash: &mut super::hash::Check) -> R<()> {
-        assert!(bytes <= IO_BYTES as usize);
+        assert!(bytes <= self.bufs[3].size as usize);
         self.finish(true)?;
         self.enqueue()?;
         let data = unsafe { std::slice::from_raw_parts(self.mapped, bytes) };
@@ -532,10 +527,10 @@ impl Compute {
         }
     }
     pub fn host(&mut self) -> &mut [u8] {
-        unsafe { std::slice::from_raw_parts_mut(self.mapped, IO_BYTES as usize) }
+        unsafe { std::slice::from_raw_parts_mut(self.mapped, self.bufs[3].size as usize) }
     }
     pub fn copy_weights(&self, from: u64, to: u64, count: u64) {
-        assert!(from + count <= IO_BYTES && to + count <= self.bufs[0].size);
+        assert!(from + count <= self.bufs[3].size && to + count <= self.bufs[0].size);
         assert_eq!((from | to | count) % 4, 0);
         unsafe {
             let region = [vk::BufferCopy::default()

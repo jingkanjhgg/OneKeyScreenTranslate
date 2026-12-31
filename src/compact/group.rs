@@ -262,8 +262,39 @@ impl Plan {
         Ok(())
     }
 }
+// An exact upper bound is available for a single request. Never shrink
+// below that bound based on an estimated translation length. Require a
+// run of short requests after growing to avoid repeated driver allocations
+// when small and larger prompts alternate.
+#[derive(Default)]
+struct ContextPool {
+    hold: u8,
+}
+impl ContextPool {
+    fn capacity(&mut self, planned: usize, single: Option<(usize, u32)>) -> usize {
+        let short = super::SHORT_CONTEXT as usize;
+        if planned != super::SMALL_CONTEXT as usize
+            || !single.is_some_and(|(prompt, limit)| prompt + limit as usize <= short)
+        {
+            self.hold = 8;
+            // A series of very long prompts used to free and reallocate
+            // roughly 60–96 MiB for every change of 32 slots. Drivers may
+            // defer releasing the old backing store. Only switch to the
+            // largest pool after passing the 56 MiB history boundary.
+            return if planned > 896 { 1536 } else { planned };
+        }
+        if self.hold != 0 {
+            self.hold -= 1;
+            planned
+        } else {
+            short
+        }
+    }
+}
+
 pub fn worker(m: &mut Model, rx: Receiver<Option<Req>>) {
     let mut instructions = Instructions::new(&m.tok);
+    let mut pool = ContextPool::default();
     let mut backlog = VecDeque::new();
     let mut forced = VecDeque::<Line>::new();
     let mut last_bulk: Option<Instant> = None;
@@ -349,6 +380,11 @@ pub fn worker(m: &mut Model, rx: Receiver<Option<Req>>) {
         if plan.lines.is_empty() {
             continue;
         }
+        let single = match plan.lines.as_slice() {
+            [line] => Some((line.ids.len(), line.req.max)),
+            _ => None,
+        };
+        let cap = pool.capacity(cap, single);
         if let Err(err) = plan.process(m, cap, &mut instructions) {
             // If actual generation exceeded the shared pool, replay only
             // unfinished requests. Reserve space for the entire allowed
@@ -385,6 +421,30 @@ pub fn worker(m: &mut Model, rx: Receiver<Option<Req>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn short_pool_never_introduces_a_capacity_replay_or_resizes_on_alternating_requests() {
+        let mut pool = ContextPool::default();
+        let short = crate::compact::SHORT_CONTEXT as usize;
+        let normal = crate::compact::SMALL_CONTEXT as usize;
+        let tiny = Some((short - 80, 80));
+        assert_eq!(pool.capacity(normal, tiny), short);
+        for _ in 0..20 {
+            assert_eq!(pool.capacity(normal, Some((short - 79, 80))), normal);
+            assert_eq!(pool.capacity(normal, tiny), normal);
+            assert_eq!(pool.capacity(normal, None), normal);
+        }
+        for _ in 0..8 {
+            assert_eq!(pool.capacity(normal, tiny), normal);
+        }
+        assert_eq!(pool.capacity(normal, tiny), short);
+        for cap in [640, 768, 896] {
+            assert_eq!(pool.capacity(cap, tiny), cap);
+        }
+        for cap in (928..=1536).step_by(32) {
+            assert_eq!(pool.capacity(cap, tiny), 1536);
+        }
+        assert_eq!(pool.capacity(normal, tiny), normal);
+    }
     #[test]
     fn only_identical_instruction_and_capacity_can_reuse_slots() {
         let mut h = Instructions {

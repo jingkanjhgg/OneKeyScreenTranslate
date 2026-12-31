@@ -13,6 +13,9 @@ pub use worker::{engine_mode, Local};
 pub const FILE: &str = "Hy-MT2-1.8B-1.25Bit.gguf";
 pub const NAME: &str = "Hy-MT2-1.8B-1.25Bit";
 pub const MAX_BATCH: usize = 16;
+// Short single prompts can use a smaller backing buffer without changing
+// the planning window, maximum answer length, or batch composition.
+const SHORT_CONTEXT: u32 = 192;
 const SMALL_CONTEXT: u32 = 256;
 const SCREEN_CONTEXT: u32 = 640;
 const EXTRA: usize = 2048;

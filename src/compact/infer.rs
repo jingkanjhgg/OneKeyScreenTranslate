@@ -21,6 +21,10 @@ const ROW: usize = 1680;
 const PACKED: usize = 1152;
 const STRIDE: u32 = 1_982_720;
 pub(super) const MICRO: usize = 64;
+// One u32 per token embedding address, then 1,024 words per path.
+// A half MiB also accommodates 312 new Q6_K embeddings in one upload.
+const RUN_IO: usize = 512 * 1024;
+const _: () = assert!(RUN_IO >= 4 * MICRO * (1 + 1024) && RUN_IO >= ROW);
 pub struct Step<'a> {
     pub id: u32,
     pub path: &'a [u16],
@@ -46,7 +50,7 @@ impl Model {
         let tok = Text::load(&mut file, &mut check)?;
         let mut vocab = tok.candidates();
         vocab.sort_unstable();
-        let cap = super::SMALL_CONTEXT;
+        let cap = super::SHORT_CONTEXT;
         // The prompt start marker is used for input only. Its embedding
         // must never enter the output projection.
         let start_slot = vocab.len() + super::EXTRA;
@@ -145,6 +149,9 @@ impl Model {
             }
         }
         check.verify()?;
+        // Large transfers are finished. Release the 4 MiB host staging area
+        // and keep just one small bidirectional mapping for inference.
+        g.finish_uploads(RUN_IO as u64)?;
         read_row(&file, START, &mut g.host()[..ROW])?;
         pack_rows(&g, start_slot, 1)?;
         Ok(Self {
@@ -172,12 +179,12 @@ impl Model {
         if ids.len() > super::EXTRA {
             return Err("vocab capacity".into());
         }
-        if !ids.is_empty() {
-            for (&id, data) in ids.iter().zip(self.g.host().chunks_exact_mut(ROW)) {
+        for chunk in ids.chunks(RUN_IO / ROW) {
+            for (&id, data) in chunk.iter().zip(self.g.host().chunks_exact_mut(ROW)) {
                 read_row(&self.file, id, data)?;
             }
-            pack_rows(&self.g, self.base, ids.len())?;
-            self.vocab.extend_from_slice(&ids);
+            pack_rows(&self.g, self.vocab.len(), chunk.len())?;
+            self.vocab.extend_from_slice(chunk);
         }
         Ok(())
     }
