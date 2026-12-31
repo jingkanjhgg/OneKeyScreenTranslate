@@ -2,9 +2,7 @@
 
 Read foreign-language web pages in Simplified Chinese. This Windows app places translated text over the original text, checks for changes while scrolling, and lets you switch back to the source. The user interface is in Chinese.
 
-**[Download stable for Windows x64 (v2.3.1)](https://github.com/jingkanjhgg/OneKeyScreenTranslate/releases/download/v2.3.1/QiyuanTranslate-2.3.1-windows-x64.zip)** · [Releases and checksums](https://github.com/jingkanjhgg/OneKeyScreenTranslate/releases) · [中文](README.md) · [Build from source](CONTRIBUTING.md)
-
-This checkout and its local Windows package are the **2.3.2 development preview**. The download above points to stable 2.3.1. The preview still bundles a single 462 MB Compact translation model. See the [changelog](CHANGELOG.md).
+**[Download stable for Windows x64 (v2.3.2)](https://github.com/jingkanjhgg/OneKeyScreenTranslate/releases/download/v2.3.2/QiyuanTranslate-2.3.2-windows-x64.zip)** · [Releases and checksums](https://github.com/jingkanjhgg/OneKeyScreenTranslate/releases) · [中文](README.md) · [Build from source](CONTRIBUTING.md)
 
 > **Upgrading**  Exit the previous app from its tray menu. Extract the new archive into an empty folder to avoid leftover download scripts. Older built-in profiles switch to Compact automatically. Custom service and GGUF settings are preserved. If you use your own GGUF, copy that file to the new model directory. See the [changelog](CHANGELOG.md).
 

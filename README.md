@@ -2,9 +2,7 @@
 
 把电脑屏幕上的外文翻成简体中文，显示在原文所在的位置。适合看新闻、逛国外商店、读外文教程。滚动网页后停一下，程序会继续翻译新内容。
 
-**[下载 Windows 正式版（v2.3.1）](https://github.com/jingkanjhgg/OneKeyScreenTranslate/releases/download/v2.3.1/QiyuanTranslate-2.3.1-windows-x64.zip)**　·　[发布说明和校验值](https://github.com/jingkanjhgg/OneKeyScreenTranslate/releases)　·　[English](README.en.md)　·　[模型与接口](docs/models.md)　·　[参与开发](CONTRIBUTING.md)
-
-这份源码和本地便携包为 **2.3.2 开发预览版**。上面的链接指向 2.3.1 正式版。预览版仍只内置一个 462 MB 轻量模型，改动见[更新记录](CHANGELOG.md)。
+**[下载 Windows 正式版（v2.3.2）](https://github.com/jingkanjhgg/OneKeyScreenTranslate/releases/download/v2.3.2/QiyuanTranslate-2.3.2-windows-x64.zip)**　·　[发布说明和校验值](https://github.com/jingkanjhgg/OneKeyScreenTranslate/releases)　·　[English](README.en.md)　·　[模型与接口](docs/models.md)　·　[参与开发](CONTRIBUTING.md)
 
 > **从旧版升级**　从托盘退出旧程序，把新版解压到空文件夹，避免残留旧下载脚本。旧版内置模型设置会自动切换到轻量版。自定义接口与自选 GGUF 的设置会保留，使用自选文件时请单独复制该文件。详见[更新记录](CHANGELOG.md)。
 
