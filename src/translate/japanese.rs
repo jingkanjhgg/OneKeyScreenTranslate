@@ -177,6 +177,9 @@ pub(super) fn label(text: &str, explicit: bool) -> Option<&'static str> {
         "再生する" => "播放",
         "一時停止" => "暂停",
         "全画面表示" => "全屏显示",
+        "獲得経験値" => "获得经验值",
+        "経験値" => "经验值",
+        "攻撃力" => "攻击力",
         "編集" => "编辑",
         "複製" => "复制",
         "開始" => "开始",
@@ -199,14 +202,105 @@ pub(super) fn label(text: &str, explicit: bool) -> Option<&'static str> {
     })
 }
 
+// Only distinctive Japanese spellings can opt a Han-only row into auto
+// detection. Require a complete numeric field, never a prefix of prose.
+pub(super) fn counter(text: &str) -> Option<(&'static str, &str)> {
+    let (k, value) = text.split_once([':', '：'])?;
+    let name = match k.trim() {
+        "獲得経験値" => "获得经验值",
+        "経験値" => "经验值",
+        "攻撃力" => "攻击力",
+        _ => return None,
+    };
+    let value = value.trim();
+    static NUMBER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^[+＋]?(?:[0-9０-９]{1,10}|[0-9０-９]{1,3}(?:[,，][0-9０-９]{3}){1,3})$")
+            .unwrap()
+    });
+    NUMBER.is_match(value).then_some((name, value))
+}
+
+fn character_limits(text: &str) -> Option<String> {
+    if !text.contains("文字") {
+        return None;
+    }
+    static LENGTH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^(パスワード|ユーザー名|ユーザ名|ニックネーム|名前|暗証番号|タイトル)(?:は|を)",
+            r"([1-9][0-9]{0,4})文字以上([1-9][0-9]{0,4})文字(以内|以下|未満)",
+            r"(?:で(?:入力|設定|指定)してください|です)([。！!]?)$"
+        ))
+        .unwrap()
+    });
+    let c = LENGTH.captures(text)?;
+    let lo = c[2].parse::<u32>().ok()?;
+    let hi = c[3].parse::<u32>().ok()?;
+    let exclusive = &c[4] == "未満";
+    if lo > hi || (lo == hi && exclusive) {
+        return None;
+    }
+    let name = match &c[1] {
+        "パスワード" => "密码",
+        "ユーザー名" | "ユーザ名" => "用户名",
+        "ニックネーム" => "昵称",
+        "名前" => "姓名",
+        "暗証番号" => "个人识别码",
+        "タイトル" => "标题",
+        _ => return None,
+    };
+    let bound = if exclusive { "少于" } else { "最多" };
+    Some(format!(
+        "{name}至少要有 {lo} 个字符，{bound} {hi} 个字符{}",
+        &c[5]
+    ))
+}
+
 pub(super) fn quantity(text: &str) -> Option<String> {
+    if let Some((name, value)) = counter(text) {
+        return Some(format!("{name}：{value}"));
+    }
+    let folded;
+    let text = if text.len() <= 144 && text.chars().any(|c| ('０'..='９').contains(&c)) {
+        folded = text
+            .chars()
+            .map(|c| {
+                if ('０'..='９').contains(&c) {
+                    (b'0' + (c as u32 - '０' as u32) as u8) as char
+                } else {
+                    c
+                }
+            })
+            .collect::<String>();
+        folded.as_str()
+    } else {
+        text
+    };
     if text.len() > 144 || !text.as_bytes().iter().any(u8::is_ascii_digit) {
         return None;
     }
+    if let Some(answer) = character_limits(text) {
+        return Some(answer);
+    }
+    if text.contains("効果") {
+        static STACK: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+            r"^(この|その)?効果は(?:最大)?([0-9]{1,4})回まで(?:重複|累積|スタック)(?:します|する|可能です)([。！!]?)$"
+        ).unwrap()
+        });
+        if let Some(c) = STACK.captures(text) {
+            let subject = if c.get(1).is_some() {
+                "该效果"
+            } else {
+                "效果"
+            };
+            return Some(format!("{subject}最多可叠加 {} 次{}", &c[2], &c[3]));
+        }
+    }
     static COUNT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-        r"^(?:お?(?:1|一)人様?|(?:1|一)回)(?:につき|あたり|当たり)?([0-9]{1,6})(枚|点|個|台|冊|件)(?:まで|限り)(購入できます|購入可能です|です)?([。！!]?)$"
-    ).unwrap()
+        Regex::new(concat!(
+        r"^(?:この商品は|こちらの商品は)?(?:お?(?:1|一)人様?|(?:1|一)回)(?:につき|あたり|当たり)?",
+        r"([0-9]{1,6})(枚|点|個|台|冊|件)(?:まで|限り)(購入できます|購入可能です|ご購入いただけます|です)?([。！!]?)$"
+    )).unwrap()
     });
     if let Some(c) = COUNT.captures(text) {
         let subject = if text.contains('回') {
@@ -222,12 +316,22 @@ pub(super) fn quantity(text: &str) -> Option<String> {
             "冊" => "册",
             _ => return None,
         };
-        let action = if c.get(3).is_some_and(|v| v.as_str().starts_with("購入")) {
+        let item = if text.contains("商品は") {
+            "此商品"
+        } else {
+            ""
+        };
+        let action = if c.get(3).is_some_and(|v| v.as_str().contains("購入")) {
             "最多可购买"
+        } else if !item.is_empty() {
+            "限购"
         } else {
             "限"
         };
-        return Some(format!("{subject}{action} {} {classifier}{}", &c[1], &c[4]));
+        return Some(format!(
+            "{item}{subject}{action} {} {classifier}{}",
+            &c[1], &c[4]
+        ));
     }
     static CHILD: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
@@ -434,6 +538,39 @@ fn travel_notice(source: &str) -> Option<String> {
     None
 }
 pub(super) fn notice(source: &str) -> Option<String> {
+    let body = source.strip_suffix('。').unwrap_or(source);
+    let end = if body == source { "" } else { "。" };
+    let fixed = match body {
+        "所持金が足りません" | "所持金が不足しています" => Some("持有金额不足"),
+        "残高が足りません" | "残高が不足しています" => Some("余额不足"),
+        "まだ終わったわけじゃない"
+        | "まだ終わったわけではない"
+        | "まだ終わったわけではありません" => Some("还没结束呢"),
+        _ => None,
+    };
+    if let Some(answer) = fixed {
+        return Some(format!("{answer}{end}"));
+    }
+    if source.contains("忘れ") {
+        static REMINDER: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(concat!(
+            r"^(お釣り|おつり|レシート|領収書|カード|切符|きっぷ|チケット|商品)(?:を|の|は)",
+            r"(?:お?取り忘れのないよう(?:に)?(?:ご注意|お願い)ください|お?取り忘れなく|忘れずにお取りください)([。！!]?)$"
+        )).unwrap()
+        });
+        if let Some(c) = REMINDER.captures(source) {
+            let item = match &c[1] {
+                "お釣り" | "おつり" => "找零",
+                "レシート" => "小票",
+                "領収書" => "收据",
+                "カード" => "卡片",
+                "商品" => "商品",
+                "チケット" => "票",
+                _ => "车票",
+            };
+            return Some(format!("请别忘了取走{item}{}", &c[2]));
+        }
+    }
     if let Some(s) = travel_notice(source) {
         return Some(s);
     }
@@ -592,6 +729,22 @@ pub(super) fn hints(text: &str, mut add: impl FnMut(&str, &str)) {
         return;
     }
     let has = |words: &[&str]| words.iter().any(|s| text.contains(s));
+    if has(&["お釣り", "おつり"])
+        && has(&[
+            "支払",
+            "レジ",
+            "会計",
+            "現金",
+            "小銭",
+            "円",
+            "レシート",
+            "お返し",
+            "取り忘れ",
+        ])
+    {
+        add("お釣り", "找零");
+        add("おつり", "找零");
+    }
     if has(&["終電", "終バス", "始発電車"])
         && has(&[
             "間に合",
@@ -1027,8 +1180,69 @@ mod tests {
     }
 
     #[test]
+    fn japanese_counters_and_shop_notices_do_not_capture_ordinary_prose() {
+        use crate::{
+            config::Config,
+            translate::{foreign, known, terms},
+        };
+        let cfg = Config::default();
+        for (s, t) in [
+            ("獲得経験値：1,250", "获得经验值：1,250"),
+            ("経験値: ＋５９", "经验值：＋５９"),
+            ("攻撃力： +48", "攻击力：+48"),
+            ("所持金が足りません。", "持有金额不足。"),
+            (
+                "お釣りをお取り忘れのないようご注意ください。",
+                "请别忘了取走找零。",
+            ),
+            ("レシートのお取り忘れなく！", "请别忘了取走小票！"),
+            (
+                "この効果は最大3回まで重複します。",
+                "该效果最多可叠加 3 次。",
+            ),
+        ] {
+            assert!(foreign(s, 0));
+            assert_eq!(known(s, &cfg).as_deref(), Some(t), "{s}");
+        }
+        for s in [
+            "攻击力：100",
+            "经验值：200",
+            "余额：99",
+            "獲得経験値：1,2",
+            "経験値：5 请确认",
+        ] {
+            assert!(!foreign(s, 0), "{s}");
+        }
+        assert!(!foreign("獲得経験値：125", 1));
+        for s in [
+            "明日釣りに行きたい。",
+            "釣り道具を忘れずに。",
+            "お釣りはいりません。",
+        ] {
+            assert!(!terms(s, "").iter().any(|(_, v)| v == "找零"));
+            assert!(notice(s).is_none());
+        }
+        assert!(terms("お釣りは100円です。", "お釣り=零钱")
+            .iter()
+            .any(|(k, v)| k == "お釣り" && v == "零钱"));
+    }
+
+    #[test]
     fn quantities_keep_classifier_person_price_and_strict_boundary() {
         for (s, t) in [
+            ("この商品はお一人様３点までです。", "此商品每人限购 3 件。"),
+            (
+                "お一人様につき3点までご購入いただけます。",
+                "每人最多可购买 3 件。",
+            ),
+            (
+                "パスワードは8文字以上16文字以内で入力してください。",
+                "密码至少要有 8 个字符，最多 16 个字符。",
+            ),
+            (
+                "ニックネームは２文字以上８文字未満です。",
+                "昵称至少要有 2 个字符，少于 8 个字符。",
+            ),
             ("お一人様につき4冊まで", "每人限 4 册"),
             ("1回あたり8枚まで購入可能です。", "每次最多可购买 8 张。"),
             ("3歳未満のお子さまは無料です。", "未满 3 岁的儿童免费。"),
@@ -1049,6 +1263,11 @@ mod tests {
             "1000円未満で送料無料",
             "500円以上で送料無料（離島を除く）",
             "1回につき4点まで購入できません。",
+            "パスワードは16文字以上8文字以内です。",
+            "パスワードは8文字以上8文字未満です。",
+            "ユーザー名は8文字以上15文字以内で入力しないでください。",
+            "この効果は最大5回まで重複しません。",
+            "この商品はお一人様3点までです。ただし会員は除きます。",
         ] {
             assert_eq!(quantity(s), None, "{s}");
         }

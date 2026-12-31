@@ -9,7 +9,7 @@ use std::{
 const DISK_MAX_ENTRIES: usize = 2048;
 const DISK_MAX_BYTES: usize = 1024 * 1024;
 // Bump when stricter checks would reject results saved by an earlier build.
-const VALIDATION_REVISION: &str = "validation-v5";
+const VALIDATION_REVISION: &str = "validation-v6";
 pub struct Memory {
     entries: HashMap<String, (String, u64)>,
     order: BTreeMap<u64, String>,

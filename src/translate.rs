@@ -45,7 +45,8 @@ fn mixed_control(text: &str) -> Option<(&str, &str)> {
     Some((&text[..text.len() - value.trim_start().len()], tail))
 }
 pub(crate) fn japanese_control(text: &str, lang: usize) -> bool {
-    matches!(lang, 0 | 2) && japanese::label(text, lang == 2).is_some()
+    matches!(lang, 0 | 2)
+        && (japanese::label(text, lang == 2).is_some() || japanese::counter(text).is_some())
 }
 pub fn foreign(text: &str, lang: usize) -> bool {
     if text.chars().any(kana) {
@@ -943,6 +944,7 @@ pub fn known(text: &str, config: &Config) -> Option<String> {
             }
             if !text.contains(['\n', '\r']) {
                 if let Some(value) = english::booking_deadline(&s)
+                    .or_else(|| english::short_message(&s))
                     .or_else(|| english::valid_from(&s))
                     .or_else(|| relations::adjustment(&s))
                     .or_else(|| english::missed_departure(&s))

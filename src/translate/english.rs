@@ -280,6 +280,83 @@ pub(super) fn booking_deadline(text: &str) -> Option<String> {
     Some(format!("最迟可在{event}前{quantity}{action}{subject}{end}"))
 }
 
+// Distinguish when the booking was made from when it can be changed.
+fn booking_window(s: &str) -> Option<String> {
+    if !s.contains(" made ") || !s.contains(" until ") {
+        return None;
+    }
+    static WINDOW: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^(bookings?|reservations?|appointments?) made (after|before) ",
+            r"((?:1[0-2]|0?[1-9])(?::[0-5][0-9])? ?[ap]m) (?:cannot|can't|can’t) be ",
+            r"(changed|modified|cancell?ed) until ([a-z]+)$"
+        ))
+        .unwrap()
+    });
+    let c = WINDOW.captures(s)?;
+    let kind = if c[1].starts_with("appointment") {
+        "预约"
+    } else {
+        "预订"
+    };
+    let when = if &c[2] == "before" {
+        "之前"
+    } else {
+        "之后"
+    };
+    let time = super::canonical(&c[3]);
+    let action = if c[4].starts_with("cancel") {
+        "取消"
+    } else {
+        "更改"
+    };
+    let limit = match &c[5] {
+        "tomorrow" => "明天",
+        "noon" => "中午",
+        "midnight" => "午夜",
+        day => weekday(day)?,
+    };
+    Some(format!("{time}{when}提交的{kind}要到{limit}才能{action}"))
+}
+
+pub(super) fn short_message(lower: &str) -> Option<String> {
+    if lower.len() > 120 {
+        return None;
+    }
+    let (s, stop) = lower
+        .strip_suffix('.')
+        .map(|s| (s, "。"))
+        .or_else(|| lower.strip_suffix('!').map(|s| (s, "！")))
+        .unwrap_or((lower, ""));
+    if let Some(deal) = s.strip_prefix("buy ") {
+        let (paid, free) = deal.strip_suffix(" free")?.split_once(" get ")?;
+        let paid = paid.strip_suffix(',').unwrap_or(paid);
+        return Some(format!("买{}送{}{stop}", number(paid)?, number(free)?));
+    }
+    // "Barely" still implies success, unlike "almost".
+    if let Some((who, tail)) = s.split_once(" barely made it") {
+        let who = match who {
+            "i" => "我",
+            "we" => "我们",
+            "you" => "你",
+            "he" => "他",
+            "she" => "她",
+            "they" => "他们",
+            _ => return None,
+        };
+        let result = match tail {
+            "" => "做到了",
+            " in time" | " on time" => "赶上了",
+            " out" => "出来了",
+            " home" => "到了家",
+            " back" => "回来了",
+            _ => return None,
+        };
+        return Some(format!("{who}好不容易才{result}{stop}"));
+    }
+    booking_window(s).map(|body| format!("{body}{stop}"))
+}
+
 // A time attached to a table or alarm describes the reservation or alarm
 // itself. Keep it next to that noun, not the act of setting or booking it.
 pub(super) fn scheduled_request(lower: &str) -> Option<String> {
@@ -1022,6 +1099,46 @@ pub(super) fn hints(s: &str, mut add: impl FnMut(&str, &str)) {
             add("glide", "滑翔");
         }
     }
+    if has(&[
+        "critical hit",
+        "critical hits",
+        "critical damage",
+        "damage dealt",
+        "damage taken",
+    ]) && has(&[
+        "skill",
+        "mana",
+        "hp",
+        "attack",
+        "charge",
+        "charges",
+        "armor",
+        "armour",
+        "enemies",
+        "enemy",
+        "cooldown",
+        "shield",
+        "weapon",
+        "weapons",
+        "combat",
+        "abilities",
+        "spell",
+        "stacks",
+    ]) {
+        add("critical hit chance", "暴击率");
+        add("critical hit damage", "暴击伤害");
+        add("critical damage", "暴击伤害");
+        add("critical hit", "暴击");
+        add("critical hits", "暴击");
+        add("damage dealt", "造成的伤害");
+        add("damage taken", "受到的伤害");
+    }
+    if has(&[
+        "device", "devices", "account", "accounts", "browser", "browsers",
+    ]) {
+        add("sign you out", "退出登录");
+        add("log you out", "退出登录");
+    }
     if has(&["shift", "ctrl", "alt", "click", "drag"]) {
         add("add to the selection", "追加选择");
         add("add to selection", "追加选择");
@@ -1240,6 +1357,50 @@ pub(super) fn hints(s: &str, mut add: impl FnMut(&str, &str)) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_time_qualifier_does_not_reverse_the_permission_or_the_outcome() {
+        for (s, target) in [
+            (
+                "bookings made after 6 pm cannot be changed until tomorrow.",
+                "下午6点之后提交的预订要到明天才能更改。",
+            ),
+            (
+                "appointments made before 11:30 am can't be canceled until noon",
+                "上午11:30之前提交的预约要到中午才能取消",
+            ),
+            ("buy two, get one free.", "买二送一。"),
+            ("buy 3 get 2 free!", "买3送2！"),
+            ("we barely made it!", "我们好不容易才做到了！"),
+            ("they barely made it on time.", "他们好不容易才赶上了。"),
+        ] {
+            assert_eq!(super::short_message(s).as_deref(), Some(target));
+        }
+        for s in [
+            "reservations made by phone cannot be canceled until tomorrow.",
+            "appointments made after 3 pm cannot be changed until friday unless you call.",
+            "bookings made after 20 pm cannot be canceled until tomorrow.",
+            "we almost made it.",
+            "she barely made it through surgery.",
+            "buy two get one free with a coupon",
+            "buy one get 50% off",
+        ] {
+            assert!(super::short_message(s).is_none(), "{s}");
+        }
+    }
+
+    #[test]
+    fn critical_hit_needs_a_combat_context() {
+        for (s, expect) in [
+            ("a critical hit restores two charges.", true),
+            ("the film was a critical hit.", false),
+            ("that was the critical hit of the baseball game.", false),
+        ] {
+            let mut hit = false;
+            super::hints(s, |k, v| hit |= k == "critical hit" && v == "暴击");
+            assert_eq!(hit, expect, "{s}");
+        }
+    }
+
     #[test]
     fn late_arrival_misses_the_service_but_a_near_miss_is_different() {
         for (s, expected) in [

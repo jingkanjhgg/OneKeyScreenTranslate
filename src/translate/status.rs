@@ -5,6 +5,7 @@ use super::time_unit;
 use regex::Regex;
 use std::sync::LazyLock;
 mod actions;
+mod prompts;
 
 fn quantity(s: &str) -> Option<&'static str> {
     Some(match s.strip_suffix('s').unwrap_or(s) {
@@ -373,6 +374,9 @@ fn range(s: &str) -> Option<String> {
 pub(super) fn label(text: &str, s: &str) -> Option<String> {
     if s.len() > 84 || text.contains(['\r', '\n']) {
         return None;
+    }
+    if let Some(answer) = prompts::prompt(text, s) {
+        return Some(answer);
     }
     if s.ends_with('%') {
         return progress(s);
