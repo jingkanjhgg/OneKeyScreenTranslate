@@ -1495,7 +1495,9 @@ impl Reader {
             controls::hide_graphics(frame, &mut gray);
         }
         let view = if !photo && self.lang <= 2 && !mixed && !color_detail {
-            viewport::plain(&gray, w, h, den)
+            // Small Japanese punctuation benefits from the full page margins
+            // in the dedicated language model.
+            viewport::plain(&gray, w, h, den).filter(|v| self.lang != 2 || !v.block || v.native)
         } else {
             None
         };

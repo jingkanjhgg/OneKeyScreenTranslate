@@ -67,6 +67,7 @@ fn three_dots(f: &Frame, rect: Area) -> bool {
     };
     let h = rect.3;
     (before.bottom - before.top) * 2 > h
+        && a.x - (before.x + before.width) <= h / 2
         && (b.x - a.x - (c.x - b.x)).abs() <= 1
         && (c.x - a.x) * 3 <= h * 4
         && [a, b, c].iter().all(|g| {
@@ -208,12 +209,31 @@ fn doubled_mark(text: &str) -> Option<String> {
     None
 }
 
+// One visually similar character in a word. These are candidates only:
+// keep the original unless two full-line rereads agree, digits included.
+fn word_candidate(s: &str) -> Option<String> {
+    let (from, to) = if s.contains("隆る") || s.contains("隆りる") || s.contains("隆って") {
+        ("隆", "降")
+    } else if s.contains("宮業時間") || s.contains("宮業を") {
+        ("宮業", "営業")
+    } else if s.contains("富業時間") || s.contains("富業を") {
+        ("富業", "営業")
+    } else if s.contains("雨が放って") || s.contains("雪が放って") {
+        ("が放って", "が降って")
+    } else if s.contains("プラウザ") {
+        ("プラウザ", "ブラウザ")
+    } else {
+        return None;
+    };
+    (s.matches(from).count() == 1).then(|| s.replacen(from, to, 1))
+}
+
 fn ambiguous_shortcut(text: &str) -> Option<(&str, String)> {
     let (keys, _) = text.split_once(['を', 'で'])?;
     let (prefix, key) = keys.rsplit_once('+')?;
     let modifier = match prefix {
         "Ctrl" | "Alt" | "Shift" | "Ctrl+Shift" => prefix,
-        "AIt" => "Alt",
+        "AIt" | "』lt" => "Alt",
         "CtrlI" | "CtrI" => "Ctrl",
         _ => return None,
     };
@@ -240,6 +260,7 @@ fn confirms_shortcut(
     rect: Area,
     original: &str,
     expected: &str,
+    whole: &str,
 ) -> bool {
     let changes_number = original.bytes().any(|b| b.is_ascii_digit());
     if changes_number && !matches!(reader.backup.get(), Some(Some(_))) {
@@ -301,7 +322,14 @@ fn confirms_shortcut(
             }
         }
     }
-    false
+    // A full-height crop can segment the modifier differently. Recheck
+    // the complete line if one crop confirmed it and the key is unchanged.
+    matches == 1
+        && !changes_number
+        && !original.contains('$')
+        && h <= 24
+        && read(reader, f, rect, Focus::Hangul)
+            .is_some_and(|v| same_line(&v, &whole.replacen(original, expected, 1)))
 }
 
 pub(super) fn verify(
@@ -316,6 +344,8 @@ pub(super) fn verify(
         || !(12..=48).contains(&h)
         || w > 1280
         || !(weak
+            || line.text.contains(['隆', '宮', '富', 'プ', '放'])
+            || line.text.ends_with('中')
             || line.text.chars().any(|c| c.is_ascii_digit())
             || line.text.contains("(に")
             || line.text.contains("、、")
@@ -339,13 +369,18 @@ pub(super) fn verify(
         f.ink_bounds((x - 2, y - 2, w + 4, h + 4))
             .unwrap_or(line.rect)
     };
-    if s.ends_with(['.', '…']) {
+    if s.ends_with(['.', '…', '中']) {
         let stem = s.trim_end_matches(['.', '…']);
         if stem.ends_with('中') && !matches!(&s[stem.len()..], "..." | "…") {
             let corrected = format!("{stem}...");
-            if crate::translate::japanese_control(&corrected, reader.lang) && three_dots(f, tight())
-            {
-                line.text = corrected;
+            if crate::translate::japanese_control(&corrected, reader.lang) {
+                // A trailing mark can fall outside the OCR box. Include a
+                // narrow margin, but only accept three distinct low dots.
+                let (a, b, c, d) = tight();
+                let width = (c + d).min(f.area.2 - a);
+                if three_dots(f, (a, b, width, d)) {
+                    line.text = corrected;
+                }
             }
         }
         return;
@@ -357,24 +392,32 @@ pub(super) fn verify(
         if let Some((original, expected)) = ambiguous_shortcut(&s) {
             let rect = tight();
             *budget -= 1;
-            // Without a Latin reader, a misread currency sign needs three
-            // full-line votes with distinct preprocessing.
+            // If the shortcut crop fails, allow two full-line readings for
+            // a modifier typo, or three for a duplicated currency symbol.
+            // Never relax numeric-key or Latin-reader checks here.
             let full_agreement = |reader: &mut Reader| {
-                if !original.ends_with("+$")
-                    || s.matches('$').count() != 1
-                    || matches!(reader.backup.get(), Some(Some(_)))
+                if matches!(reader.backup.get(), Some(Some(_)))
                     || rect.3 > 24
+                    || original.bytes().any(|b| b.is_ascii_digit())
                 {
                     return false;
                 }
+                let modes = if original.ends_with("+$") && s.matches('$').count() == 1 {
+                    [Focus::Row, Focus::Handle, Focus::Detail].as_slice()
+                } else if original.ends_with("+S$") && s.matches('$').count() == 1 {
+                    [Focus::Native, Focus::Detail, Focus::Hangul].as_slice()
+                } else if !original.contains('$') {
+                    [Focus::Native, Focus::Row].as_slice()
+                } else {
+                    return false;
+                };
                 let candidate = s.replacen(original, &expected, 1);
-                [Focus::Row, Focus::Handle, Focus::Detail]
-                    .into_iter()
-                    .all(|mode| {
-                        read(reader, f, rect, mode).is_some_and(|v| same_line(&v, &candidate))
-                    })
+                modes.iter().all(|&mode| {
+                    read(reader, f, rect, mode).is_some_and(|v| same_line(&v, &candidate))
+                })
             };
-            if confirms_shortcut(reader, f, rect, original, &expected) || full_agreement(reader) {
+            if confirms_shortcut(reader, f, rect, original, &expected, &s) || full_agreement(reader)
+            {
                 line.text = s.replacen(original, &expected, 1);
             }
         }
@@ -385,7 +428,7 @@ pub(super) fn verify(
     let rect = tight();
     if let (Some((i, _)), Some((j, _)), None) = (a, b, digits.next()) {
         let gap = &s[i + 1..j];
-        if matches!(gap, "~" | "～" | "一" | "") && wave(f, rect) {
+        if matches!(gap, "~" | "～" | "一" | "…" | "て" | "") && wave(f, rect) {
             let mut range = s.clone();
             range.replace_range(i + 1..j, "〜");
             // For two adjacent digits, require another independent reading
@@ -405,6 +448,7 @@ pub(super) fn verify(
     }
     // Never supply a digit or price separator on the strength of context.
     // Two separate image passes must agree on the entire corrected string.
+    let mut check_contrast = false;
     let candidate = if s.contains("(に") && !s.contains(')') && s.matches('(').count() == 1 {
         s.replace("(に", "に")
     } else if s.contains("、、") && s.matches('、').count() == 2 {
@@ -424,6 +468,9 @@ pub(super) fn verify(
         })
     {
         s.replacen('.', ",", 1)
+    } else if let Some(word) = word_candidate(&s) {
+        check_contrast = true;
+        word
     } else if let Some(single) = doubled_mark(&s)
         .filter(|v| s.chars().count() >= 8 || crate::translate::japanese_control(v, reader.lang))
     {
@@ -432,7 +479,9 @@ pub(super) fn verify(
         // Only a single non-numeric kanji may change. Require two full
         // readings, including all surrounding characters, to agree.
         *budget -= 1;
-        if let Some(other) = read(reader, f, rect, Focus::Row).filter(|v| one_kanji_change(&s, v)) {
+        if let Some(other) = read(reader, f, rect, Focus::Row)
+            .filter(|v| one_kanji_change(&s, v) && word_candidate(v).is_none())
+        {
             if [Focus::Native, Focus::Detail, Focus::Handle]
                 .into_iter()
                 .any(|mode| read(reader, f, rect, mode).as_deref() == Some(&other))
@@ -445,13 +494,24 @@ pub(super) fn verify(
         return;
     };
     *budget -= 1;
-    // For larger glyphs Handle and Native would have identical input.
-    if [Focus::Native, Focus::Row, Focus::Detail, Focus::Handle]
-        .into_iter()
-        .filter(|&mode| mode != Focus::Handle || rect.3 <= 24)
-        .filter(|&mode| read(reader, f, rect, mode).is_some_and(|v| same_line(&v, &candidate)))
-        .nth(1)
-        .is_some()
+    // For larger glyphs Handle and Native have identical input, as do
+    // Hangul and Row. The extra contrast pass is only for confusable words.
+    if [
+        Focus::Native,
+        Focus::Row,
+        Focus::Detail,
+        Focus::Handle,
+        Focus::Hangul,
+    ]
+    .into_iter()
+    .filter(|&mode| match mode {
+        Focus::Handle => rect.3 <= 24,
+        Focus::Hangul => rect.3 <= 24 && check_contrast,
+        _ => true,
+    })
+    .filter(|&mode| read(reader, f, rect, mode).is_some_and(|v| same_line(&v, &candidate)))
+    .nth(1)
+    .is_some()
     {
         line.text = candidate;
     }
@@ -506,6 +566,27 @@ mod tests {
             ("ありません", "あります"),
         ] {
             assert!(!one_kanji_change(a, b));
+        }
+    }
+    #[test]
+    fn similar_kanji_and_kana_are_checked_in_context() {
+        for (a, b) in [
+            ("雨が隆る", "雨が降る"),
+            ("電車を隆りる", "電車を降りる"),
+            ("宮業時間は9時から", "営業時間は9時から"),
+            ("プラウザで開く", "ブラウザで開く"),
+        ] {
+            assert_eq!(word_candidate(a).as_deref(), Some(b));
+        }
+        for a in [
+            "富士山",
+            "高橋隆さん",
+            "神宮",
+            "プレビュー",
+            "雨が降る",
+            "隆る隆る",
+        ] {
+            assert_eq!(word_candidate(a), None);
         }
     }
     #[test]

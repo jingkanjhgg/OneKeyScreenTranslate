@@ -57,7 +57,8 @@ pub(super) fn plain(gray: &[u8], w: i32, h: i32, align: i32) -> Option<View> {
     }
     // Look for repeated runs as wide as a full glyph. Spacing alone
     // confuses the internal gaps of Japanese glyphs with word breaks.
-    // A gutter or mixed rows fall back to the original sparse-page mode.
+    // Avoid crossing a gutter. A block of mixed scripts also needs a
+    // consistent baseline pitch to keep distinct controls separated.
     let tallest = rows.iter().map(|r| r.3).max()?;
     let mut wide_rows = 0;
     for &(x, y, width, height) in &rows {
@@ -85,9 +86,22 @@ pub(super) fn plain(gray: &[u8], w: i32, h: i32, align: i32) -> Option<View> {
         }
         wide_rows += usize::from(wide * 3 > runs);
     }
-    let block = wide_rows == rows.len();
-    if wide_rows != 0 && (!block || rows.len() < 3 || min_h < 24) {
-        return None;
+    let block = wide_rows > 0;
+    if block {
+        if rows.len() < 3 || (rows.len() < 4 && (wide_rows != rows.len() || min_h < 24)) {
+            return None;
+        }
+        // Latin and kana ascenders can alternate even on a regular grid.
+        // Estimate the pitch over the entire column, not just its first pair.
+        let steps = (rows.len() - 1) as i32;
+        let pitch = (last.1 - first.1 + steps / 2) / steps;
+        if pitch > 4 * tallest
+            || rows
+                .windows(2)
+                .any(|p| (p[1].1 - p[0].1 - pitch).abs() > min_h / 4)
+        {
+            return None;
+        }
     }
     let start = |v: i32| (v - 18).max(0) / align * align;
     let end = |v: i32, n: i32| ((v + 18 + align - 1) / align * align).min(n);
@@ -172,6 +186,18 @@ mod tests {
         stamp(&mut g, 40, 70, 26, 30);
         stamp(&mut g, 40, 130, 12, 30);
         assert!(plain(&g, W, H, 2).is_none());
+        let mut irregular = g.clone();
+        stamp(&mut irregular, 40, 207, 26, 30);
+        assert!(plain(&irregular, W, H, 2).is_none());
+        stamp(&mut g, 40, 190, 26, 30);
+        assert!(plain(&g, W, H, 2).unwrap().block);
+
+        let mut bilingual = vec![252; (W * H) as usize];
+        for (j, y) in [10, 56, 110, 156, 210].iter().enumerate() {
+            stamp(&mut bilingual, 40, *y, if j % 2 == 0 { 9 } else { 20 }, 23);
+        }
+        let view = plain(&bilingual, W, H, 2).unwrap();
+        assert!(view.block && !view.native);
     }
 
     #[test]
