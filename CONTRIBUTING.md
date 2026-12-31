@@ -12,7 +12,7 @@ cargo test --release --locked
 cargo build --release --locked
 ~~~
 
-The executable needs the native libraries and data listed in [third-party components](docs/third-party.md) beside it. The simplest way to get them is to extract the [matching Windows release](https://github.com/jingkanjhgg/OneKeyScreenTranslate/releases/tag/v2.3.1). The build script uses the extracted directory for resources only. It compiles your executable and copies the runtime files into a new directory. It refuses to overwrite an existing output directory. Use a clean release directory with the bundled Compact model. The script verifies its SHA-256 and copies only that model from the model directory.
+The executable needs the native libraries and data listed in [third-party components](docs/third-party.md) beside it. The simplest way to get them is to extract the [compatible 2.3.1 Windows runtime](https://github.com/jingkanjhgg/OneKeyScreenTranslate/releases/tag/v2.3.1). The build script uses the extracted directory for resources only. It compiles your executable and copies the runtime files into a new directory. It refuses to overwrite an existing output directory. Use a clean release directory with the bundled Compact model. The script verifies its SHA-256 and copies only that model from the model directory.
 
 ~~~powershell
 .\scripts\Build.ps1 -Runtime 'D:\apps\QiyuanTranslate' -Output 'D:\apps\screen-dev'
