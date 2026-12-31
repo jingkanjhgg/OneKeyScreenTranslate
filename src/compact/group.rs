@@ -1,10 +1,10 @@
 //! Share exact token prefixes within one request group. Histories are
 //! paths of slot indexes, so attention never crosses from one suffix into
-//! another. Drop all paths before the next group. Completed replies are
+//! another. Only fixed instruction slots may survive a group. Completed replies are
 //! delivered one at a time without waiting for the longest line.
 use super::{
     gpu::R,
-    infer::{Model, Step},
+    infer::{Model, Step, MICRO},
     text::END,
     worker::Req,
 };
@@ -45,6 +45,61 @@ impl Line {
         }
     }
 }
+// A plan always assigns slots 0..n to its first prompt. Only keep the
+// identity of a known, constant instruction between plans. There is no
+// cache of user text, glossary entries or per-request output projections.
+struct Instructions {
+    templates: [Vec<u32>; 3],
+    resident: Option<(usize, usize)>, // template index, physical KV capacity
+}
+impl Instructions {
+    fn new(tok: &super::text::Text) -> Self {
+        use crate::translate::{CASUAL_INSTRUCTION, LITERAL_INSTRUCTION, NATURAL_INSTRUCTION};
+        let templates =
+            [NATURAL_INSTRUCTION, LITERAL_INSTRUCTION, CASUAL_INSTRUCTION].map(|text| {
+                let mut ids = tok.prompt(text).unwrap_or_default();
+                ids.pop(); // The assistant marker follows the input, never the header.
+                ids.truncate(MICRO - 2);
+                ids
+            });
+        Self {
+            templates,
+            resident: None,
+        }
+    }
+    // Take, don't borrow: a cancelled or failed plan leaves nothing valid.
+    fn begin(&mut self, ids: &[u32], cap: usize) -> (usize, Option<(usize, usize)>) {
+        let prev = self.resident.take();
+        let Some(index) = self
+            .templates
+            .iter()
+            .position(|t| !t.is_empty() && ids.starts_with(t))
+        else {
+            return (0, None);
+        };
+        let key = Some((index, cap));
+        let skip = if key == prev {
+            self.templates[index].len().min(ids.len().saturating_sub(2))
+        } else {
+            0
+        };
+        (skip, key)
+    }
+}
+
+// Preserve the reference kernel selection for every token. A lone final
+// token uses the single-row path only if it did so without prefix reuse.
+fn chunk_end(first: usize, total: usize) -> usize {
+    let matrix_end = total - usize::from(total % MICRO == 1);
+    if first == matrix_end {
+        total
+    } else if matrix_end - first == MICRO + 1 {
+        first + MICRO - 1
+    } else {
+        (first + MICRO).min(matrix_end)
+    }
+}
+
 struct Plan {
     lines: Vec<Line>,
     order: Vec<(usize, usize)>,
@@ -109,7 +164,8 @@ impl Plan {
         self.lines.push(line);
         Ok(())
     }
-    fn process(&mut self, m: &mut Model, cap: usize) -> R<()> {
+    fn process(&mut self, m: &mut Model, cap: usize, instructions: &mut Instructions) -> R<()> {
+        let (mut pos, mut keep) = instructions.begin(&self.lines[0].ids, cap);
         let mut more = Vec::new();
         for line in &self.lines {
             more.extend_from_slice(&line.ids);
@@ -119,7 +175,10 @@ impl Plan {
         m.activate(more)?;
         let mut used = self.order.len();
         let mut free = Vec::new();
-        for chunk in self.order.chunks(64) {
+        while pos < self.order.len() {
+            let end = chunk_end(pos, self.order.len());
+            let chunk = &self.order[pos..end];
+            pos = end;
             if self.lines.iter().all(|l| l.req.done()) {
                 for l in &mut self.lines {
                     l.finished = true;
@@ -162,6 +221,8 @@ impl Plan {
             }
             if used + live.len() > cap {
                 if free.len() < live.len() {
+                    // Recycling an unreferenced slot can overwrite a prefix.
+                    keep = None;
                     unused(
                         cap,
                         live.iter().map(|&i| self.lines[i].path.as_slice()),
@@ -197,10 +258,12 @@ impl Plan {
                 self.lines[i].take(m, next)
             }
         }
+        instructions.resident = keep;
         Ok(())
     }
 }
 pub fn worker(m: &mut Model, rx: Receiver<Option<Req>>) {
+    let mut instructions = Instructions::new(&m.tok);
     let mut backlog = VecDeque::new();
     let mut forced = VecDeque::<Line>::new();
     let mut last_bulk: Option<Instant> = None;
@@ -286,7 +349,7 @@ pub fn worker(m: &mut Model, rx: Receiver<Option<Req>>) {
         if plan.lines.is_empty() {
             continue;
         }
-        if let Err(err) = plan.process(m, cap) {
+        if let Err(err) = plan.process(m, cap, &mut instructions) {
             // If actual generation exceeded the shared pool, replay only
             // unfinished requests. Reserve space for the entire allowed
             // output of that one request (up to the 1,536-token limit).
@@ -322,6 +385,38 @@ pub fn worker(m: &mut Model, rx: Receiver<Option<Req>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_identical_instruction_and_capacity_can_reuse_slots() {
+        let mut h = Instructions {
+            templates: [vec![7, 11, 9], vec![7, 10, 11], vec![]],
+            resident: None,
+        };
+        let prompt = [7, 11, 9, 15, 25, 0];
+        let (skip, key) = h.begin(&prompt, 256);
+        assert_eq!(skip, 0);
+        h.resident = key;
+        assert_eq!(h.begin(&[7, 11, 9, 97, 0], 256).0, 3);
+        assert_eq!(h.begin(&prompt, 256).0, 0); // prior plan cancelled
+        h.resident = key;
+        assert_eq!(h.begin(&prompt, 640).0, 0);
+        h.resident = key;
+        assert_eq!(h.begin(&[7, 10, 11, 11, 0], 256).0, 0);
+        h.resident = key;
+        assert_eq!(h.begin(&[7, 11, 99, 10, 9, 0], 256), (0, None));
+    }
+    #[test]
+    fn prefill_reuse_never_changes_the_single_row_kernel() {
+        for total in 3..=1536 {
+            for mut pos in 0..=(MICRO - 2).min(total - 2) {
+                while pos < total {
+                    let end = chunk_end(pos, total);
+                    assert!((1..=MICRO).contains(&(end - pos)));
+                    assert_eq!(end - pos == 1, total % MICRO == 1 && end == total);
+                    pos = end;
+                }
+            }
+        }
+    }
     #[test]
     fn only_unreferenced_slots_can_be_reused() {
         let mut free = vec![0, 1, 2];

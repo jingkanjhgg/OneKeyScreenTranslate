@@ -20,7 +20,7 @@ const ROW: usize = 1680;
 // Each row holds 8 groups of 256 nibbles with eight half scales per group.
 const PACKED: usize = 1152;
 const STRIDE: u32 = 1_982_720;
-const MICRO: usize = 64;
+pub(super) const MICRO: usize = 64;
 pub struct Step<'a> {
     pub id: u32,
     pub path: &'a [u16],

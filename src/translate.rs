@@ -2197,6 +2197,11 @@ fn local_input(source: &str) -> String {
     BANK.replace_all(&input, "$1 on the riverbank$2")
         .into_owned()
 }
+pub(crate) const CASUAL_INSTRUCTION: &str = "请将以下文本翻译为简体中文。注意翻译的风格要严格符合【日常生活口语，准确传达原意，符合中文表达习惯，避免生硬的直译】\n\n";
+pub(crate) const NATURAL_INSTRUCTION: &str = "请将以下文本翻译为简体中文。注意翻译的风格要严格符合【用自然流畅的现代汉语，按上下文理解多义词和习语。保留原意、否定、条件、数字、单位和专名。只输出译文】\n\n";
+pub(crate) const LITERAL_INSTRUCTION: &str =
+    "将以下文本翻译为简体中文，注意只需要输出翻译后的结果，不要额外解释：\n\n";
+
 fn hy(server: &Server, source: &str, refs: &[(String, String)]) -> Result<String> {
     for round in 0..2 {
         let (text, kept) = if round == 1 {
@@ -2256,13 +2261,14 @@ fn hy(server: &Server, source: &str, refs: &[(String, String)]) -> Result<String
         } else {
             format!("参考下面的翻译：\n{}\n\n", rules.join("\n"))
         };
-        let prompt = if round == 0 && japanese::casual_comparison(source) {
-            format!("{prefix}请将以下文本翻译为简体中文。注意翻译的风格要严格符合【日常生活口语，准确传达原意，符合中文表达习惯，避免生硬的直译】\n\n{text}")
+        let instruction = if round == 0 && japanese::casual_comparison(source) {
+            CASUAL_INSTRUCTION
         } else if round == 0 && !source.chars().any(|c| kana(c) || matches!(c, '가'..='힣')) {
-            format!("{prefix}请将以下文本翻译为简体中文。注意翻译的风格要严格符合【用自然流畅的现代汉语，按上下文理解多义词和习语。保留原意、否定、条件、数字、单位和专名。只输出译文】\n\n{text}")
+            NATURAL_INSTRUCTION
         } else {
-            format!("{prefix}将以下文本翻译为简体中文，注意只需要输出翻译后的结果，不要额外解释：\n\n{text}")
+            LITERAL_INSTRUCTION
         };
+        let prompt = format!("{prefix}{instruction}{text}");
         let raw=server.chat(json!({"model":server.model,"messages":[{"role":"user","content":prompt}],"stream":false,"temperature":0,"max_tokens":(text.chars().count()*2+32).clamp(64,1024)}))?;
         let answer = news_location(source, include_last_day(source, tidy(unmask(raw, &kept))));
         let answer = english::strict_age(answer, refs);
