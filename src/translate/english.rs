@@ -319,6 +319,19 @@ fn booking_window(s: &str) -> Option<String> {
     Some(format!("{time}{when}提交的{kind}要到{limit}才能{action}"))
 }
 
+// An initial wish ("if only we had ...") has no quantitative limit.
+// Ordinary conditions such as "if only one item fits" still need one.
+pub(super) fn wish(s: &str) -> bool {
+    static WISH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^if only (?:i|we|you|he|she|they|it|(?:my|your|our|his|her|their) [a-z]+) ",
+            r"(?:had|could|were|knew|would|hadn['’]t) [^,;.!?\r\n]+[.!]?$"
+        ))
+        .unwrap()
+    });
+    s.starts_with("if only ") && WISH.is_match(s)
+}
+
 pub(super) fn short_message(lower: &str) -> Option<String> {
     if lower.len() > 120 {
         return None;
@@ -354,7 +367,122 @@ pub(super) fn short_message(lower: &str) -> Option<String> {
         };
         return Some(format!("{who}好不容易才{result}{stop}"));
     }
-    booking_window(s).map(|body| format!("{body}{stop}"))
+    // Isolated responses have a conventional reading. Do not apply this to
+    // a partial match ("I'll pass the ball", "a close call from the ref").
+    let reply = match s {
+        "i'll pass" | "i’ll pass" | "i'll pass, thanks" | "i’ll pass, thanks" => {
+            if s.ends_with("thanks") {
+                "我就算了，谢谢"
+            } else {
+                "我就算了"
+            }
+        }
+        "you're telling me" | "you’re telling me" if stop == "！" => "可不是嘛",
+        "that was a close call" | "what a close call" => "真是好险",
+        "it slipped my mind" | "that slipped my mind" => "我给忘了",
+        "i wouldn't go that far" | "i wouldn’t go that far" => "我倒不至于这么说",
+        "i'll sleep on it" | "i’ll sleep on it" => "我考虑一晚再决定",
+        "it doesn't ring a bell" | "it doesn’t ring a bell" => "我没什么印象",
+        "let's play it by ear" | "let’s play it by ear" => "咱们到时候再看吧",
+        "you can say that again" if stop == "！" => "说得太对了",
+        _ => return booking_window(s).map(|body| format!("{body}{stop}")),
+    };
+    Some(format!("{reply}{stop}"))
+}
+
+// Disambiguate a single expression for the local model. Keep the subject,
+// the rest of the sentence and any numbers for the usual validation pass.
+// Never rewrite multiple lines, quoted strings, or glossary-backed prompts.
+pub(super) fn clarify_expression(source: &str) -> Option<String> {
+    let body = source.trim();
+    if body.len() > 180 || body.contains(['\r', '\n', '"', '“', '”', '`']) {
+        return None;
+    }
+    let s = body.to_ascii_lowercase();
+    let (stem, stop) = s
+        .strip_suffix(['.', '!', '?'])
+        .map_or((s.as_str(), ""), |v| (v, &body[v.len()..]));
+    if stem.contains(['.', '!', '?', ';']) {
+        return None;
+    }
+    if stem.ends_with("an arm and a leg") && stem.contains("cost") {
+        static COST: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+                r"\b(?:cost|costs|costing) (?:(?:me|her|him|you|us|them) )?an arm and a leg$",
+            )
+            .unwrap()
+        });
+        if COST.is_match(stem) {
+            return Some(format!(
+                "{}a fortune{stop}",
+                &body[..stem.len() - "an arm and a leg".len()]
+            ));
+        }
+    }
+    if stem.ends_with(" for the world") && stem.contains(" miss ") {
+        static EVENT: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+            r"(?i)^(i|we) (?:really )?would(?:n['’]t| not) miss (it|this|that|(?:your|his|her|their|the|this) (?:wedding|party|graduation|concert|game|show|birthday|performance)) for the world$"
+        ).unwrap()
+        });
+        let c = EVENT.captures(&body[..stem.len()])?;
+        let event = match c[2].to_ascii_lowercase().as_str() {
+            "it" | "that" => "that opportunity",
+            "this" => "this opportunity",
+            _ => &c[2],
+        };
+        return Some(format!(
+            "{} would never miss {event} under any circumstances{stop}",
+            &c[1]
+        ));
+    }
+    if stem.contains("take a rain check") {
+        static LATER: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+            r"^((?:can|could|may) (?:i|we)|(?:we|i) (?:can|could)) take a rain check(?: on (lunch|dinner|brunch|breakfast|coffee|our date|our meeting))?$"
+        ).unwrap()
+        });
+        let c = LATER.captures(stem)?;
+        let plan = c.get(2).map_or("it", |v| v.as_str());
+        return Some(format!(
+            "{} postpone {plan} until another day{stop}",
+            &body[..c[1].len()]
+        ));
+    }
+    if stem.starts_with("it slipped my mind that ") {
+        return Some(format!(
+            "I forgot {}",
+            &body["it slipped my mind that ".len()..]
+        ));
+    }
+    if stem.ends_with("cross that bridge when we come to it") {
+        let prefix = stem.strip_suffix("cross that bridge when we come to it")?;
+        if matches!(
+            prefix,
+            "we'll " | "we’ll " | "we will " | "we can " | "let's " | "let’s "
+        ) {
+            return Some(format!(
+                "{}deal with that problem when it arises{stop}",
+                &body[..prefix.len()]
+            ));
+        }
+    }
+    if stem.ends_with(" a bell") {
+        static FAMILIAR: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+            r"^(?:(?:does )?(?:this|that|the|your|his|her) (name|title|song|tune)|it|that) (?:ring|rings) a bell$"
+        ).unwrap()
+        });
+        if FAMILIAR.is_match(stem) {
+            let verb = if stem.ends_with("rings a bell") {
+                "sounds familiar"
+            } else {
+                "sound familiar"
+            };
+            return Some(format!("{}{verb}{stop}", &body[..stem.rfind(" ring")? + 1]));
+        }
+    }
+    None
 }
 
 // A time attached to a table or alarm describes the reservation or alarm
@@ -522,6 +650,60 @@ fn ui_and_duration(s: &str, mut add: impl FnMut(&str, &str)) {
 pub(super) fn hints(s: &str, mut add: impl FnMut(&str, &str)) {
     let has = |words: &[&str]| words.iter().any(|w| word_at(s, w));
     ui_and_duration(s, &mut add);
+    if wish(s) {
+        add("if only", "要是");
+    }
+    if s.contains("make it") {
+        static ATTEND: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(concat!(
+                r"^(?:sorry, )?(?:i|we|he|she|they) (can['’]t|cannot) make it ",
+                r"(?:tonight|tomorrow|on (?:mon|tues|wednes|thurs|fri|satur|sun)day)[.!]?$"
+            ))
+            .unwrap()
+        });
+        if let Some(m) = ATTEND.captures(s) {
+            add(&format!("{} make it", &m[1]), "去不了");
+        }
+    }
+    if (s.contains("hold the line") || s.contains("hold your ground"))
+        && has(&["backup", "reinforcements", "troops", "falls back", "enemy"])
+        && !has(&[
+            "call", "data", "drive", "folder", "file", "system", "disk", "restore",
+        ])
+    {
+        add("backup", "援军");
+        add("hold the line", "守住防线");
+        add("falls back", "撤退");
+    } else if s.contains("hold the line")
+        && has(&["transfer your call", "put you through", "connect you"])
+    {
+        add("hold the line", "请稍等");
+        add("put you through", "为您转接");
+    }
+    if s.contains("tap") && has(&["tap", "double-tap"]) {
+        if has(&["dodge", "block", "sprint", "attack", "jump"]) {
+            add("roll", "翻滚");
+            add("tap twice", "轻触两次");
+            add("double-tap", "轻触两次");
+            add("dodge", "闪避");
+        } else if has(&["leak", "leaking", "drip", "drips", "dripping", "faucet"])
+            && has(&["sink", "bathroom", "kitchen", "water"])
+        {
+            add("tap", "水龙头");
+        }
+    }
+    if s.contains("on hold") && has(&["put the call on hold", "put my call on hold"]) {
+        add("on hold", "暂时挂起");
+    }
+    if s.contains("rain check") {
+        if has(&["sold out", "sold-out", "out of stock"])
+            && has(&["store", "purchase", "shop", "coupon", "item"])
+        {
+            add("rain check", "缺货补购凭证");
+        } else if has(&["ticket", "tickets"]) && has(&["cancelled", "canceled", "postponed"]) {
+            add("rain check", "改期凭证");
+        }
+    }
     if s.contains("bill") {
         if has(&["get the bill passed", "get a bill passed"])
             || (has(&["senate", "parliament", "legislature", "congress"])
@@ -1082,6 +1264,7 @@ pub(super) fn hints(s: &str, mut add: impl FnMut(&str, &str)) {
             Regex::new(concat!(
                 r"\b(hold|release|press) (?:down )?(?:the |your )?(?:",
                 r"ctrl|alt|shift|spacebar|escape|enter|backspace|",
+                r"\[(?:[a-z]|ctrl|alt|shift|space|tab|enter|esc|f\d{1,2})\] to|",
                 r"(?:(?:left|right|middle|side|mouse|power|volume|home|reset|start|jump|pairing|play|stop|back|record|fire|action|shutter|control|menu|select|lock|unlock|[a-z]) ){0,2}(?:button|trigger)|",
                 r"(?:power|function|arrow|volume|jump|space|return|option|command|control|tab|delete|[a-z]|f\d{1,2}) key)\b"
             )).unwrap()
@@ -1357,6 +1540,107 @@ pub(super) fn hints(s: &str, mut add: impl FnMut(&str, &str)) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn familiar_expressions_keep_their_objects_and_leave_literal_readings_alone() {
+        for (s, expected) in [
+            (
+                "That repair cost her an arm and a leg.",
+                "That repair cost her a fortune.",
+            ),
+            (
+                "We wouldn't miss the show for the world!",
+                "We would never miss the show under any circumstances!",
+            ),
+            (
+                "Can we take a rain check on dinner?",
+                "Can we postpone dinner until another day?",
+            ),
+            (
+                "It slipped my mind that I owed him $17.",
+                "I forgot I owed him $17.",
+            ),
+            (
+                "Does that tune ring a bell?",
+                "Does that tune sound familiar?",
+            ),
+        ] {
+            assert_eq!(
+                super::clarify_expression(s).as_deref(),
+                Some(expected),
+                "{s}"
+            );
+        }
+        for s in [
+            "He lost an arm and a leg.",
+            "Please ring a bell.",
+            "Do not miss this for the world!",
+            "We crossed the bridge when we got there.",
+            "They gave me a rain check on the toaster.",
+            "We can take a rain check on the discount.",
+            "She said \"it slipped my mind that I owed him $17.\"",
+            "The name rings a bell.\nI have heard it before.",
+        ] {
+            assert!(super::clarify_expression(s).is_none(), "{s}");
+        }
+        for (s, k, v) in [
+            (
+                "Hold the line until reinforcements arrive.",
+                "hold the line",
+                "守住防线",
+            ),
+            (
+                "Hold the line while I transfer your call.",
+                "hold the line",
+                "请稍等",
+            ),
+            (
+                "The store offered a rain check on the sold-out item.",
+                "rain check",
+                "缺货补购凭证",
+            ),
+        ] {
+            assert!(terms(s, "").contains(&(k.into(), v.into())));
+            assert_eq!(terms(s, &format!("{k}=自定义"))[0].1, "自定义");
+        }
+    }
+    #[test]
+    fn a_wish_is_distinct_from_a_restriction_and_a_reply_needs_the_whole_line() {
+        for (s, t) in [
+            ("If only we had known!", "要是我们早知道就好了！"),
+            ("If only I could go back.", "要是我能回去就好了。"),
+        ] {
+            assert!(acceptable(s, t, &terms(s, "")), "{s}");
+        }
+        for s in [
+            "If only one ticket is available, call me.",
+            "Only the owner can delete this account.",
+            "If only we had the key, the others could not enter.",
+        ] {
+            assert!(!acceptable(s, "要是有票就好了。", &[]), "{s}");
+        }
+        for s in [
+            "i'll pass the ball.",
+            "let's play it by ear on the piano.",
+            "i'll sleep on it tonight.",
+            "it slipped my mind that she was away.",
+        ] {
+            assert_eq!(super::short_message(s), None);
+        }
+        assert_eq!(
+            super::short_message("i’ll pass, thanks!").as_deref(),
+            Some("我就算了，谢谢！")
+        );
+        assert_eq!(
+            terms("I can't make it work tonight.", "")
+                .iter()
+                .find(|(_, v)| v == "去不了"),
+            None
+        );
+        assert_eq!(
+            terms("I can't make it tomorrow.", "make it=到场")[0].1,
+            "到场"
+        );
+    }
     #[test]
     fn a_time_qualifier_does_not_reverse_the_permission_or_the_outcome() {
         for (s, target) in [

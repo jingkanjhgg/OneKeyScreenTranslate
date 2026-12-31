@@ -4,9 +4,24 @@
 use regex::Regex;
 use std::sync::LazyLock;
 
-fn control(text: &str) -> Option<String> {
-    let (command, action) = text.split_once(" to ")?;
-    let (verb, key) = [
+fn binding(command: &str) -> Option<(String, &str)> {
+    // A tap or long press need not have a named key. Keep it separate from
+    // key bindings so a noun in arbitrary prose can never become a button.
+    let lower = command.to_ascii_lowercase();
+    let gesture = match lower.as_str() {
+        "tap" => "轻触",
+        "double tap" | "double-tap" | "tap twice" => "轻触两次",
+        "tap and hold" | "hold" | "press and hold" | "long press" | "long-press" => "长按",
+        "click" => "点击",
+        "double-click" | "double click" => "双击",
+        "press any key" => "按任意键",
+        "press any button" => "按任意按钮",
+        _ => "",
+    };
+    if !gesture.is_empty() {
+        return Some((gesture.into(), ""));
+    }
+    let verb = [
         "press and hold",
         "hold down",
         "hold",
@@ -15,26 +30,24 @@ fn control(text: &str) -> Option<String> {
         "release",
     ]
     .into_iter()
-    .find_map(|v| {
-        command
-            .get(..v.len())
-            .filter(|s| s.eq_ignore_ascii_case(v))
-            .and_then(|_| Some((v, command.get(v.len()..)?.strip_prefix(' ')?)))
+    .find(|v| {
+        lower
+            .strip_prefix(v)
+            .is_some_and(|suffix| suffix.starts_with(' '))
     })?;
-    let (key, twice) = key
-        .strip_suffix(" twice")
-        .map_or((key, false), |k| (k, true));
+    let twice = lower.ends_with(" twice");
+    let end = command.len() - if twice { " twice".len() } else { 0 };
+    let key = command.get(verb.len() + 1..end)?;
     let check = key
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(key);
     static KEY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-            r"^(?:(?:Ctrl|Alt|Shift|Win)\+){0,3}",
-            r"(?:[A-Z0-9]|F(?:[1-9]|1[0-9]|2[0-4])|Ctrl|Alt|Shift|Space(?:bar)?|Tab|",
-            r"Esc(?:ape)?|Enter|Return|Backspace|Delete|Home|End|Left|Right|Up|Down|LMB|RMB)$"
-        ))
-        .unwrap()
+            r"^(?:(?i:Ctrl|Alt|Shift|Win)\+){0,3}",
+            r"(?:[A-Z0-9]|(?i:F(?:[1-9]|1[0-9]|2[0-4])|(?:(?:Left|Right) )?(?:Ctrl|Alt|Shift)|",
+            r"Space(?:bar)?|Tab|Esc(?:ape)?|Enter|Return|Backspace|Delete|Home|End|Left|Right|Up|Down|LMB|RMB))$"
+        )).unwrap()
     });
     if !KEY.is_match(check) {
         return None;
@@ -47,8 +60,18 @@ fn control(text: &str) -> Option<String> {
         ("release", _) => "松开",
         _ => "按住",
     };
-    let action = match action.to_ascii_lowercase().as_str() {
+    Some((format!("{verb} {key} "), check))
+}
+
+fn control(text: &str) -> Option<String> {
+    // ASCII case folding keeps the byte offsets of the original binding.
+    let lower = text.to_ascii_lowercase();
+    let (command, action) = lower.split_once(" to ")?;
+    let (prefix, check) = binding(&text[..command.len()])?;
+    let action = match action {
         "continue" => "继续",
+        "start" => "开始",
+        "retry" | "try again" => "重试",
         "confirm" => "确认",
         "cancel" => "取消",
         "skip" => "跳过",
@@ -57,23 +80,33 @@ fn control(text: &str) -> Option<String> {
         "close" => "关闭",
         "go back" => "返回",
         "save" => "保存",
+        "view details" => "查看详情",
         "open the menu" | "open menu" => "打开菜单",
         "open settings" => "打开设置",
         "open the map" | "open map" => "打开地图",
+        "open the door" => "开门",
         "interact" => "互动",
+        "talk" => "对话",
         "jump" => "跳跃",
         "dodge" => "闪避",
+        "roll" => "翻滚",
         "sprint" => "冲刺",
         "crouch" => "蹲下",
         "aim" => "瞄准",
         "attack" => "攻击",
         "block" => "格挡",
+        "fire" if !check.is_empty() => "开火",
+        "pick up" if !check.is_empty() => "拾取",
+        "pick up the item" => "拾取物品",
+        "swap" => "切换",
+        "equip" => "装备",
+        "unequip" => "卸下装备",
         "reload" if check == "R" => "换弹",
         "reload the page" => "重新加载页面",
         "revive your teammate" => "复活队友",
         _ => return None,
     };
-    Some(format!("{verb} {key} {action}"))
+    Some(format!("{prefix}{action}"))
 }
 
 fn stat(s: &str) -> Option<String> {
@@ -100,6 +133,10 @@ fn stat(s: &str) -> Option<String> {
         "damage taken" => "受到的伤害",
         "damage dealt" => "造成的伤害",
         "damage reduction" => "伤害减免",
+        "damage over time" => "持续伤害",
+        "reload speed" => "换弹速度",
+        "fire resistance" if value.ends_with('%') => "火焰抗性",
+        "health regeneration" | "hp regeneration" => "生命恢复",
         "damage taken while blocking" => "格挡时受到的伤害",
         "attack power" => "攻击力",
         "attack speed" => "攻击速度",
@@ -122,6 +159,17 @@ fn stat(s: &str) -> Option<String> {
 }
 
 fn effect(s: &str) -> Option<String> {
+    if let Some(x) = s.strip_suffix(" times") {
+        let (what, n) = x.rsplit_once(' ')?;
+        if n.len() <= 3 && n.bytes().all(|v| v.is_ascii_digit()) && !n.starts_with('0') {
+            let prefix = match what {
+                "this effect stacks up to" | "this effect can stack up to" => "此效果",
+                "stacks up to" => "",
+                _ => return None,
+            };
+            return Some(format!("{prefix}最多可叠加 {n} 次"));
+        }
+    }
     static MODIFIER: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
         r"^(increase|reduce|decrease)s? (damage (?:dealt|taken)|critical hit chance|critical hit damage|",
@@ -225,6 +273,17 @@ mod tests {
             ("Hold [Shift] to sprint.", "按住 [Shift] 冲刺。"),
             ("Press Ctrl+Shift+S to save", "按 Ctrl+Shift+S 保存"),
             ("Press F12 twice to dodge", "连按两次 F12 闪避"),
+            ("PRESS R TO RELOAD", "按 R 换弹"),
+            ("PRESS [Tab] TO OPEN MAP", "按 [Tab] 打开地图"),
+            ("Hold Right Shift to sprint.", "按住 Right Shift 冲刺。"),
+            ("Tap twice to dodge.", "轻触两次闪避。"),
+            ("Hold to confirm", "长按确认"),
+            ("Double-tap to roll", "轻触两次翻滚"),
+            ("Hold [X] to pick up", "按住 [X] 拾取"),
+            (
+                "This effect can stack up to 17 times.",
+                "此效果最多可叠加 17 次。",
+            ),
             (
                 "Press Ctrl+R to reload the page.",
                 "按 Ctrl+R 重新加载页面。",
@@ -234,6 +293,14 @@ mod tests {
         }
         for t in [
             "Hold your ground to continue",
+            "Tap the window to continue",
+            "Press to continue negotiations",
+            "Press X twice twice to skip",
+            "Press twice to skip",
+            "Hold to pick up",
+            "This effect stacks up to 3 times per player.",
+            "Stacks up to -4 times",
+            "This effect never stacks up to 5 times",
             "Press F25 to skip",
             "Press [E to interact",
             "Press Ctrl+R to reload",

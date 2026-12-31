@@ -400,6 +400,11 @@ pub(super) fn label(text: &str, s: &str) -> Option<String> {
         text.push_str(tail);
         text
     };
+    if let Some(remaining) = base.strip_prefix("connection lost. ") {
+        if remaining.starts_with("reconnecting in ") {
+            return timer(remaining).map(|t| finish(format!("连接已断开。{t}")));
+        }
+    }
     if base.as_bytes().first().is_some_and(u8::is_ascii_digit) {
         return items(base).or_else(|| remaining(base)).map(finish);
     }
@@ -457,6 +462,36 @@ pub(super) fn label(text: &str, s: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use crate::{config::Config, translate::known};
+    #[test]
+    fn session_and_save_actions_preserve_the_consequence() {
+        let mut cfg = Config::default();
+        for (s, expected) in [
+            ("Stay signed in?", "保持登录状态吗？"),
+            (
+                "Are you sure you want to exit without saving?",
+                "确定要放弃保存并退出吗？",
+            ),
+            ("Discard changes and exit", "放弃更改并退出"),
+            ("Unmute site", "取消此网站的静音"),
+            (
+                "Connection lost. Reconnecting in 14 seconds...",
+                "连接已断开。14 秒后重新连接…",
+            ),
+        ] {
+            assert_eq!(known(s, &cfg).as_deref(), Some(expected), "{s}");
+        }
+        for s in [
+            "Connection lost. Reconnecting in 4 days and 5 hours.",
+            "Don't stay signed in?",
+            "Quit without saving the entire file?",
+            "Unmute site settings",
+        ] {
+            assert!(super::label(s, &s.to_ascii_lowercase()).is_none(), "{s}");
+        }
+        cfg.glossary = "Save=存盘".into();
+        assert_eq!(known("Save and quit", &cfg), None);
+    }
+
     #[test]
     fn file_status_needs_complete_objects_destinations_and_actions() {
         let cfg = Config::default();

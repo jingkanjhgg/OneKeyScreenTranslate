@@ -1799,7 +1799,8 @@ fn acceptable(source: &str, target: &str, refs: &[(String, String)]) -> bool {
         && !target.contains("唯一")
         && !(s.matches("only").count() == 1
             && ((s.contains(", only to ") && target.contains('却'))
-                || (s.contains("can only wonder") && target.contains("不禁"))))
+                || (s.contains("can only wonder") && target.contains("不禁"))
+                || (english::wish(&s) && (target.contains("要是") || target.contains("就好了")))))
     {
         return false;
     }
@@ -2216,7 +2217,9 @@ fn hy(server: &Server, source: &str, refs: &[(String, String)]) -> Result<String
                 canonical(source)
             } else {
                 let adjusted = if refs.is_empty() {
-                    english::compare_hours(source).or_else(|| relations::clarify(source))
+                    english::compare_hours(source)
+                        .or_else(|| english::clarify_expression(source))
+                        .or_else(|| relations::clarify(source))
                 } else {
                     None
                 };
