@@ -109,8 +109,9 @@ impl Model {
             let (window, indices) = g.host().split_at_mut(bytes);
             file.read_exact(window)?;
             let rows = vocab[wrote..].partition_point(|&id| (id as usize) < first + count);
-            for (dst, &id) in indices.chunks_exact_mut(4).zip(&vocab[wrote..wrote + rows]) {
-                dst.copy_from_slice(&(id - first as u32).to_le_bytes());
+            let (offsets, _) = indices.as_chunks_mut::<4>();
+            for (dst, &id) in offsets[..rows].iter_mut().zip(&vocab[wrote..wrote + rows]) {
+                *dst = (id - first as u32).to_le_bytes();
             }
             if rows != 0 {
                 g.start()?;
@@ -180,7 +181,8 @@ impl Model {
             return Err("vocab capacity".into());
         }
         for chunk in ids.chunks(RUN_IO / ROW) {
-            for (&id, data) in chunk.iter().zip(self.g.host().chunks_exact_mut(ROW)) {
+            let (staging, _) = self.g.host().as_chunks_mut::<ROW>();
+            for (&id, data) in chunk.iter().zip(staging) {
                 read_row(&self.file, id, data)?;
             }
             pack_rows(&self.g, self.vocab.len(), chunk.len())?;
@@ -226,8 +228,9 @@ impl Model {
             let control =
                 ((*step.path.last().unwrap()) as u32) | ((step.path.len() as u32 - 1) << 16);
             host[offset..offset + 4].copy_from_slice(&control.to_le_bytes());
-            for (buf, idx) in host[offset + 4..].chunks_exact_mut(2).zip(step.path) {
-                buf.copy_from_slice(&idx.to_le_bytes())
+            let (path, _) = host[offset + 4..].as_chunks_mut::<2>();
+            for (buf, idx) in path.iter_mut().zip(step.path) {
+                *buf = idx.to_le_bytes();
             }
             if step.sample {
                 sampled.push(t as u32)

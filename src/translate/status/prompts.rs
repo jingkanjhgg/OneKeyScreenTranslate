@@ -345,8 +345,10 @@ mod tests {
         ] {
             assert!(super::prompt(t, &t.to_ascii_lowercase()).is_none(), "{t}");
         }
-        let mut cfg = Config::default();
-        cfg.glossary = "Max Health=生命上限".into();
+        let mut cfg = Config {
+            glossary: "Max Health=生命上限".into(),
+            ..Config::default()
+        };
         assert_ne!(
             known("Max Health +5", &cfg).as_deref(),
             Some("最大生命值 +5")
