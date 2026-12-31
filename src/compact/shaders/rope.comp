@@ -17,7 +17,7 @@ void main(){
  float tot=subgroupAdd(dot(v,v));
  if(gl_SubgroupInvocationID==0u)sub[gl_SubgroupID]=tot;
  barrier();
- uint norm=layer*layer_size+(head<16u?389248u:43008u)+k;
+ uint norm=layer*layer_size+(head<16u?432256u:430080u)+k;
  v*=inversesqrt((sub[0]+sub[1])/128.+eps)*vec2(f32w(norm),f32w(norm+64u));
  if(head<16u){
     temp[idx]=v.x;temp[idx+64u]=v.y;

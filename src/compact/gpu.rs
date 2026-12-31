@@ -53,7 +53,12 @@ impl Compute {
             let result = (|| -> R<_> {
                 for pd in inst.enumerate_physical_devices()? {
                     let p = inst.get_physical_device_properties(pd);
-                    if p.vendor_id != 0x10de || p.api_version < vk::API_VERSION_1_3 {
+                    if p.vendor_id != 0x10de
+                        || p.api_version < vk::API_VERSION_1_3
+                        || p.limits.max_compute_work_group_invocations < 512
+                        || p.limits.max_compute_work_group_size[0] < 512
+                        || p.limits.max_compute_shared_memory_size < 32 * (4 + 32 * 8)
+                    {
                         continue;
                     }
                     let Some(i) = inst

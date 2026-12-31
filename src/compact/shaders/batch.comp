@@ -1,0 +1,61 @@
+#version 460
+#extension GL_GOOGLE_include_directive: require
+#include "common.glsl"
+
+#define QBITS 4
+#define LEVEL (1<<(QBITS-1))
+const uint pitch=uint(8*QBITS+4);
+
+#extension GL_EXT_control_flow_attributes : require
+// Read one quantized row for up to three independent tokens. Duplicate
+// the last valid index in an incomplete tile. Only actual scores are saved.
+#define COUNT 3u
+#define WG 8u
+layout(local_size_x=WG*32u) in;
+shared float scores[COUNT*WG];
+void main(){
+    uint items=p[10];
+    uint first=gl_WorkGroupID.y*COUNT;
+    uint n=min(COUNT,items-first);
+    uint i=gl_SubgroupInvocationID;
+    uint row=gl_WorkGroupID.x*WG+gl_SubgroupID;
+    bool valid=row<p[1];
+    row=min(row,p[1]-1u);
+    float sums[COUNT];
+    uint base[COUNT];
+    [[unroll]] for(uint t=0u;t<COUNT;t++){
+        uint ord=min(items-1u,first+t);
+        uint token=(p[2+(ord>>2u)]>>((ord&3u)*8u))&255u;
+        base[t]=token*stride+normed;
+        sums[t]=0.;
+    }
+    for(uint b=0u;b<8u;b++){
+        uint a=(p[0]>>2u)+(row*8u+b)*pitch;
+        uint data=weights[a+i];
+
+        [[unroll]] for(uint j=0u;j<4u;j++){
+            vec2 d=unpackHalf2x16(weights[a+pitch-4u+j]);
+            int v0=int((data>>(8u*j))&15u),v1=int((data>>(8u*j+4u))&15u);
+            vec2 q=vec2(v0-LEVEL,v1-LEVEL);
+            [[unroll]] for(uint t=0u;t<COUNT;t++){
+                uint idx=base[t]+b*256u+64u*j+i;
+                sums[t]+=dot(vec2(temp[idx],temp[idx+32u])*d,q);
+            }
+        }
+    }
+    [[unroll]] for(uint t=0u;t<COUNT;t++){
+        float score=subgroupAdd(sums[t]);
+        if(i==0u)scores[t*WG+gl_SubgroupID]=valid?score:-3e38;
+    }
+    barrier();
+    uint t=gl_LocalInvocationID.x;
+    if(t<n){
+        uint idx=0;
+        for(uint j=1;j<WG;j++){
+            if(scores[t*WG+j]>scores[t*WG+idx])idx=j;
+        }
+        uint o=(first+t)*stride+4096u+gl_WorkGroupID.x*2u;
+        temp[o]=scores[t*WG+idx];
+        temp[o+1]=uintBitsToFloat(gl_WorkGroupID.x*WG+idx);
+    }
+}

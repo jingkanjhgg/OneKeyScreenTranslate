@@ -2,9 +2,18 @@
 #extension GL_GOOGLE_include_directive: require
 #include "common.glsl"
 
-layout(local_size_x=32) in;
+#extension GL_EXT_control_flow_attributes : require
+// Each subgroup fetches one position at a time. Reuse the same
+// workgroup storage for longer histories. Subgroup 0 folds the
+// results in causal order, keeping the original FP32 softmax recurrence.
+#define NW 16u
+#define TILE 32u
+layout(local_size_x=NW*32u) in;
+shared float scores[TILE];
+shared uvec2 vals[TILE*32u];
 void main(){
- uint i=gl_LocalInvocationID.x,h=gl_WorkGroupID.x;
+ uint warp=gl_SubgroupID;
+ uint i=gl_SubgroupInvocationID,h=gl_WorkGroupID.x;
  uint meta=gl_WorkGroupID.y*stride+16384u;
  uint pos=floatBitsToUint(temp[meta])>>16u;
  uint base=gl_WorkGroupID.y*stride+h*128u+i;
@@ -13,18 +22,38 @@ void main(){
  vec4 sum=vec4(0);
  float denom=0.,best=-1e30;
  uint begin=p[0]*p[2]*512u+(h>>2u)*64u+i;
- for(uint j=0;j<=pos;j++){
-    uint slot=(floatBitsToUint(temp[meta+1u+(j>>1u)])>>((j&1u)*16u))&65535u;
-    uint a=begin+slot*512u;
-    vec4 k=vec4(unpackHalf2x16(history[a]),unpackHalf2x16(history[a+32u]));
-    vec4 val=vec4(unpackHalf2x16(history[a+256u]),unpackHalf2x16(history[a+288u]));
-    float score=subgroupAdd(dot(k,v))*0.08838834764831845;
-    float peak=max(best,score);
-    float old=exp(best-peak),cur=exp(score-peak);
-    sum=old*sum+cur*val;
-    denom=old*denom+cur;
-    best=peak;
+
+ for(uint start=0u;start<=pos;start+=TILE){
+    [[unroll]] for(uint t=0u;t<TILE;t+=NW){
+       uint j=start+t+warp;
+       if(j<=pos){
+          uint slot=(floatBitsToUint(temp[meta+1u+(j>>1u)])>>((j&1u)*16u))&65535u;
+          uint a=begin+slot*512u;
+          vec4 k=vec4(unpackHalf2x16(history[a]),unpackHalf2x16(history[a+32u]));
+          uvec2 pair=uvec2(history[a+256u],history[a+288u]);
+          float score=subgroupAdd(dot(k,v))*0.08838834764831845;
+          if(i==0u)scores[t+warp]=score;
+          vals[(t+warp)*32u+i]=pair;
+       }
+    }
+    barrier();
+    if(warp==0u){
+       uint length=min(TILE,pos+1u-start);
+       for(uint j=0u;j<length;j++){
+          float score=scores[j];
+          uvec2 pair=vals[j*32u+i];
+          vec4 val=vec4(unpackHalf2x16(pair.x),unpackHalf2x16(pair.y));
+          float peak=max(best,score);
+          float old=exp(best-peak),cur=exp(score-peak);
+          sum=old*sum+cur*val;
+          denom=old*denom+cur;
+          best=peak;
+       }
+    }
+    // All readers must finish before scores and values are reused.
+    barrier();
  }
+ if(warp!=0u)return;
  sum/=denom;
  uint dst=base+context;
  temp[dst]=sum.x;temp[dst+64u]=sum.y;temp[dst+32u]=sum.z;temp[dst+96u]=sum.w;

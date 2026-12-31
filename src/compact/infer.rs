@@ -75,11 +75,11 @@ impl Model {
         kernel!("mapper");
         kernel!("project");
         g.check_layout()?;
-        kernel!("activate");
         kernel!("attn");
         kernel!("embed");
         kernel!("fast");
         kernel!("logits");
+        kernel!("batch");
         kernel!("norm");
         kernel!("prepack");
         kernel!("q8");
@@ -131,9 +131,9 @@ impl Model {
                 let bytes = range.len() * 4;
                 file.read_exact(&mut g.host()[..bytes])?;
                 g.start()?;
-                for &(ptr, n, rows) in tensors {
+                for &(ptr, dst, n, rows) in tensors {
                     let src = ptr - range.start;
-                    let dst = layer * STRIDE + ptr;
+                    let dst = layer * STRIDE + dst;
                     if n == 0 {
                         g.copy_weights(src as u64 * 4, dst as u64 * 4, rows as u64);
                     } else {
@@ -280,29 +280,25 @@ impl Model {
                     &[o + ptr, from, to, steps, nt],
                 )
             };
-            g.invoke("norm", [nt, 1, 1], &[o + 43136, (layer != 0) as u32]);
+            g.invoke("norm", [nt, 1, 1], &[o + 430208, (layer != 0) as u32]);
             g.sync();
             prep(2048, 32);
-            m(217216, 2048, 4096, 1, 2048);
-            m(0, 2048, 6144, 1, 512);
-            m(389376, 2048, 6656, 1, 512);
+            // Q, K and V share the input and the same row width.
+            m(0, 2048, 4096, 1, 3072);
             g.sync();
             g.invoke("rope", [20, nt, 1], &[layer, 0, self.cap]);
             g.sync();
             g.invoke("attn", [16, nt, 1], &[layer, 0, self.cap]);
             g.sync();
             prep(7168, 32);
-            m(45184, 7168, 9216, 1, 2048);
+            m(258048, 7168, 9216, 1, 2048);
             g.sync();
-            g.invoke("norm", [nt, 1, 1], &[o + 1464576, 1]);
+            g.invoke("norm", [nt, 1, 1], &[o + 1980672, 1]);
             g.sync();
             prep(2048, 32);
             // The attention intermediates are dead after norm. Reuse their slots
             // for the two MLP projections, then pack the result before writing residual.
-            m(948480, 2048, 4096, 1, 6144);
-            m(1466624, 2048, 10240, 1, 6144);
-            g.sync();
-            g.invoke("activate", [24, nt, 1], &[nt]);
+            m(948480, 2048, 4096, 1, 12288);
             g.sync();
             prep(4096, 96);
             m(432384, 4096, 9216, 3, 2048);
@@ -314,7 +310,7 @@ impl Model {
             if sampled.len() > 32 || count > 53248 {
                 return Err("projection".into());
             }
-            let mut args = [0; 10];
+            let mut args = [0; 11];
             args[0] = HEAD as u32;
             args[1] = count;
             for (i, &t) in sampled.iter().enumerate() {
@@ -323,7 +319,14 @@ impl Model {
             let n = count.div_ceil(8);
             g.invoke("norm", [nt, 1, 1], &[BYTES as u32 / 4, 1]);
             g.sync();
-            g.invoke("logits", [n, sampled.len() as u32, 1], &args);
+            // Share a pass over the vocabulary between three output rows.
+            // An individual translation keeps the cheaper single-row kernel.
+            if sampled.len() == 1 {
+                g.invoke("logits", [n, 1, 1], &args);
+            } else {
+                args[10] = sampled.len() as u32;
+                g.invoke("batch", [n, args[10].div_ceil(3), 1], &args);
+            }
             g.sync();
             g.invoke("top", [sampled.len() as u32, 1, 1], &[n]);
         }
@@ -331,26 +334,32 @@ impl Model {
     }
 }
 
-// (offset in 32-bit words, blocks per row, rows). A zero block count
-// denotes a raw norm tensor whose final field counts bytes.
-type Tensor = (u32, u32, u32);
+// (file word, device word, blocks per row, rows). A zero block count
+// denotes a raw norm tensor whose final field counts bytes. Upload Q/K/V
+// and gate/up contiguously so each set needs just one matrix dispatch.
+// Device norm offsets are also used by rope.comp.
+type Tensor = (u32, u32, u32, u32);
 fn layer_windows() -> [(std::ops::Range<u32>, &'static [Tensor]); 2] {
     [
         (
             0..948480,
             &[
-                (0, 8, 512),
-                (43008, 0, 8704),
-                (45184, 8, 2048),
-                (217216, 8, 2048),
-                (389248, 0, 512),
-                (389376, 8, 512),
-                (432384, 24, 2048),
+                (0, 172032, 8, 512),
+                (43008, 430080, 0, 8704),
+                (45184, 258048, 8, 2048),
+                (217216, 0, 8, 2048),
+                (389248, 432256, 0, 512),
+                (389376, 215040, 8, 512),
+                (432384, 432384, 24, 2048),
             ],
         ),
         (
             948480..STRIDE,
-            &[(948480, 8, 6144), (1464576, 0, 8192), (1466624, 8, 6144)],
+            &[
+                (948480, 948480, 8, 6144),
+                (1464576, 1980672, 0, 8192),
+                (1466624, 1464576, 8, 6144),
+            ],
         ),
     ]
 }
@@ -385,10 +394,11 @@ mod tests {
     #[test]
     fn uploads_cover_exactly_the_original_checkpoint() {
         let mut pos = 0;
+        let mut destinations = Vec::new();
         for (range, tensors) in layer_windows() {
             assert_eq!(pos, range.start);
             assert!(range.len() * 4 <= 4 * 1024 * 1024);
-            for &(start, blocks, rows) in tensors {
+            for &(start, dst, blocks, rows) in tensors {
                 assert_eq!(start, pos);
                 if blocks == 0 {
                     assert_eq!(rows % 4, 0);
@@ -397,9 +407,17 @@ mod tests {
                     assert_eq!(blocks * rows % 64, 0);
                     pos += blocks * rows * 42 / 4;
                 }
+                destinations.push((dst, pos - start));
             }
             assert_eq!(range.end, pos);
         }
+        destinations.sort_unstable();
+        let mut next = 0;
+        for (dst, words) in destinations {
+            assert_eq!(next, dst);
+            next += words;
+        }
+        assert_eq!(next, STRIDE);
         assert_eq!(pos * 32 * 4, BYTES as u32);
         assert_eq!(EMB + 120818 * ROW as u64, BODY);
         assert_eq!(BODY + BYTES as u64, 461860800);

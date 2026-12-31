@@ -15,11 +15,11 @@ void main(){
  uint t=tg*16u+(lane>>2u);
  uvec4 outv=uvec4(0u);
  if(t<p[1]){
-    outv.xy=uvec2(packHalf2x16(vec2(temp[src],temp[src+16u])),packHalf2x16(vec2(temp[src+32u],temp[src+48u])));
+    outv.xy=uvec2(packHalf2x16(vec2(activation(src),activation(src+16u))),packHalf2x16(vec2(activation(src+32u),activation(src+48u))));
  }
  if(t+8u<p[1]){
     src+=stride*8u;
-    outv.zw=uvec2(packHalf2x16(vec2(temp[src],temp[src+16u])),packHalf2x16(vec2(temp[src+32u],temp[src+48u])));
+    outv.zw=uvec2(packHalf2x16(vec2(activation(src),activation(src+16u))),packHalf2x16(vec2(activation(src+32u),activation(src+48u))));
  }
  pairs[idx]=outv;
 }

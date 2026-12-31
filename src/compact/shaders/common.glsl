@@ -13,3 +13,11 @@ uint u16w(uint i){return (weights[i>>1]>>((i&1u)*16u))&65535u;}
 uint u8w(uint i){return (weights[i>>2]>>((i&3u)*8u))&255u;}
 uint u8h(uint i){return (host[i>>2]>>((i&3u)*8u))&255u;}
 float f32w(uint i){return uintBitsToFloat(weights[i]);}
+
+// Apply the gate at its sole consumer. A separate activation pass
+// would write the same 6,144 floats to scratch only to read them back.
+float activation(uint at){
+    float x=temp[at];
+    if(p[0]==gate)x=x/(1.+exp(-x))*temp[at+up-gate];
+    return x;
+}

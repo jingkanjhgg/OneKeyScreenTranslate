@@ -7,7 +7,7 @@ void main(){
  uint k=gl_LocalInvocationID.x;
  uint g=gl_WorkGroupID.x;
  uint i=p[0]+g*64u+(k&15u);
- vec4 v=vec4(temp[i],temp[i+16u],temp[i+32u],temp[i+48u]);
+ vec4 v=vec4(activation(i),activation(i+16u),activation(i+32u),activation(i+48u));
  vec4 m=abs(v);
  float hi=max(subgroupMax(max(max(m.x,m.y),max(m.z,m.w))),1e-12);
  if(k<16u)temp[stride+g*16u+k]=uintBitsToFloat(packSnorm4x8(v/hi));
