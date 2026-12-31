@@ -76,8 +76,8 @@ fn stable_local_scan(quiet: Duration, since_scan: Option<Duration>) -> bool {
     quiet >= Duration::from_millis(24) && since_scan.is_none_or(|d| d >= Duration::from_millis(60))
 }
 
-// On small local windows start reading a new scene without waiting a
-// second tick. Another moving frame must settle before this can fire again.
+// The first local capture already follows the UI hide delay. Subsequent
+// movement on a large display must settle before we spend CPU on OCR.
 fn immediate_scan(
     pixels: i64,
     first: bool,
@@ -85,11 +85,11 @@ fn immediate_scan(
     since_change: Duration,
     since_scan: Duration,
 ) -> bool {
-    pixels <= 1_000_000
-        && (first
-            || !pending
-                && since_change >= Duration::from_millis(70)
-                && since_scan >= Duration::from_millis(75))
+    first
+        || pixels <= 1_000_000
+            && !pending
+            && since_change >= Duration::from_millis(70)
+            && since_scan >= Duration::from_millis(75)
 }
 
 // When the last change cost less than half a sampling interval (e.g.
@@ -1168,14 +1168,20 @@ impl App {
         SetWindowDisplayAffinity(self.home, WDA_EXCLUDEFROMCAPTURE);
         // Overlap startup with the short delay for hiding our UI. Explicit
         // selection and directly readable pages can skip model loading.
-        if operation == 2 || crate::web::browser().is_none() {
+        let direct = operation != 2 && crate::web::browser().is_some();
+        if !direct {
             self.worker.prepare_screen(&self.cfg, operation == 2);
         }
         if operation == 3 && before != self.home && self.good_window(before) {
             self.set_mode(Mode::Window(before));
             return;
         }
-        self.deadline = Some((Instant::now() + Duration::from_millis(170), operation));
+        let delay = if operation == 1 && self.cfg.compact() && !self.cfg.remote_view && !direct {
+            80
+        } else {
+            170
+        };
+        self.deadline = Some((Instant::now() + Duration::from_millis(delay), operation));
     }
     unsafe fn good_window(&self, h: HWND) -> bool {
         if h.is_null()
@@ -2852,7 +2858,8 @@ mod tests {
     fn first_frame_and_paced_window_changes_only() {
         let ms = Duration::from_millis;
         assert!(immediate_scan(600_000, true, true, ms(0), ms(0)));
-        assert!(!immediate_scan(2_000_000, true, false, ms(500), ms(500)));
+        assert!(immediate_scan(3840 * 2160, true, false, ms(0), ms(0)));
+        assert!(!immediate_scan(2_000_000, false, false, ms(500), ms(500)));
         assert!(!immediate_scan(600_000, false, true, ms(500), ms(500)));
         assert!(!immediate_scan(600_000, false, false, ms(35), ms(90)));
         assert!(!immediate_scan(600_000, false, false, ms(110), ms(70)));

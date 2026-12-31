@@ -2333,6 +2333,17 @@ pub fn stream_local(
         atomic::{AtomicUsize, Ordering},
         mpsc,
     };
+    // A single prompt already runs on the pipeline worker. No extra OS
+    // thread, scheduling or reply channel is needed in this common case.
+    if let [text] = inputs {
+        if !cancel() {
+            let value = hy(server, text, &terms(text, &cfg.glossary));
+            if !cancel() {
+                publish(text.clone(), value);
+            }
+        }
+        return;
+    }
     let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         let (tx, rx) = mpsc::channel::<(usize, Result<String>)>();
